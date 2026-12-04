@@ -1,0 +1,1065 @@
+import type {
+  Agent,
+  ArtifactChangeRef,
+  Message,
+  ProviderConfig,
+  RoomSummary,
+  ServerEvent,
+  StageSummary,
+  WebCitation,
+} from "../../shared/types";
+import type { AppDatabase } from "../db";
+import { generateQuickCompletion, streamAgentTurn, type ToolDefinition } from "./llmAdapter";
+import { parseMentionsFromText } from "./mentions";
+import { selectNextSpeakerByModerator } from "./moderator";
+import { buildFirstPersonContext, ImpersonationStreamGuard } from "./projection";
+import { executeReadWebpage, executeWebSearch } from "./webTools";
+
+type EventListener = (event: ServerEvent) => void;
+
+interface ActiveRoomExecution {
+  abortController: AbortController | null;
+  transientModelOverrides: Map<string, { providerId: string; model: string }>;
+}
+
+export class RelayEngine {
+  private readonly db: AppDatabase;
+  private readonly listeners = new Set<EventListener>();
+  private readonly activeExecutions = new Map<string, ActiveRoomExecution>();
+
+  constructor(db: AppDatabase) {
+    this.db = db;
+  }
+
+  public subscribe(listener: EventListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  public emit(event: ServerEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        this.listeners.delete(listener);
+      }
+    }
+  }
+
+  private resolveProviderAndModel(
+    preferredProviderId: string | null,
+    preferredModel: string | null,
+  ): { provider: ProviderConfig; model: string } {
+    const settings = this.db.getSettings(false);
+    const providers = this.db.listProviders(false);
+
+    const chosenProviderId = preferredProviderId || settings.defaultProviderId;
+    let provider =
+      providers.find((item) => item.id === chosenProviderId && item.enabled) ??
+      providers.find((item) => item.id === settings.defaultProviderId && item.enabled) ??
+      providers.find((item) => item.protocol !== "demo" && item.enabled && item.apiKey.trim().length > 0) ??
+      providers.find((item) => item.id === "demo")!;
+
+    if (provider.protocol !== "demo" && !provider.apiKey.trim() && provider.id !== "ollama") {
+      const demoFallback = providers.find((item) => item.id === "demo");
+      if (demoFallback && !preferredProviderId) {
+        provider = demoFallback;
+      }
+    }
+
+    const chosenModel =
+      preferredModel && preferredModel.trim().length > 0
+        ? preferredModel.trim()
+        : provider.id === settings.defaultProviderId && settings.defaultModel
+          ? settings.defaultModel
+          : (provider.models[0] ?? "council-simulator-v1");
+
+    return { provider, model: chosenModel };
+  }
+
+  private resolveModeratorModel(): { provider: ProviderConfig; model: string } {
+    const settings = this.db.getSettings(false);
+    return this.resolveProviderAndModel(settings.moderatorProviderId, settings.moderatorModel);
+  }
+
+  private expandMentionsToQueue(
+    mentionIds: string[],
+    mentionAll: boolean,
+    cast: Agent[],
+    excludeSenderId?: string,
+  ): string[] {
+    if (mentionAll) {
+      return cast
+        .filter((member) => member.id !== excludeSenderId)
+        .map((member) => member.id);
+    }
+    const castIdSet = new Set(cast.map((member) => member.id));
+    return mentionIds.filter((agentId) => castIdSet.has(agentId) && agentId !== excludeSenderId);
+  }
+
+  public async postHostMessage(roomId: string, rawContent: string): Promise<Message> {
+    const content = rawContent.trim();
+    if (!content) {
+      throw new Error("消息内容不能为空");
+    }
+    const room = this.db.getRoom(roomId);
+    if (!room) {
+      throw new Error(`未找到群聊: ${roomId}`);
+    }
+    const cast = this.db.getRoomCast(roomId);
+    const { mentionIds, mentionAll } = parseMentionsFromText(content, cast);
+
+    const hostMessage = this.db.createMessage({
+      roomId,
+      senderType: "host",
+      senderId: "host",
+      senderName: "群主",
+      senderAvatar: "👤",
+      senderColor: "#0f172a",
+      modelLabel: null,
+      content,
+      mentions: mentionIds,
+      mentionAll,
+      status: "complete",
+    });
+    this.emit({ type: "message_created", roomId, message: hostMessage });
+
+    if (this.activeExecutions.has(roomId)) {
+      const updatedSummary = this.db.updateRoomState(roomId, {
+        pendingHostInterrupt: true,
+        queuedSpeakerIds: [],
+        lastError: null,
+        touchUpdatedAt: true,
+      });
+      this.emit({ type: "room_updated", room: updatedSummary });
+      return hostMessage;
+    }
+
+    const initialQueue = this.expandMentionsToQueue(mentionIds, mentionAll, cast);
+    const updatedSummary = this.db.updateRoomState(roomId, {
+      relayStatus: cast.length > 0 ? "running" : "idle",
+      queuedSpeakerIds: initialQueue,
+      relayTurnCount: 0,
+      pendingHostInterrupt: false,
+      lastError: null,
+      touchUpdatedAt: true,
+    });
+    this.emit({ type: "room_updated", room: updatedSummary });
+
+    if (cast.length > 0) {
+      this.launchRoomLoop(roomId);
+    }
+    return hostMessage;
+  }
+
+  public async nudgeSingleAgent(roomId: string, agentId: string): Promise<void> {
+    const room = this.db.getRoom(roomId);
+    if (!room) {
+      throw new Error(`未找到群聊: ${roomId}`);
+    }
+    const cast = this.db.getRoomCast(roomId);
+    if (!cast.some((member) => member.id === agentId)) {
+      throw new Error("该角色不在当前群聊阵容中");
+    }
+    const nextQueue = [...room.queuedSpeakerIds.filter((queuedId) => queuedId !== agentId), agentId];
+    const updated = this.db.updateRoomState(roomId, {
+      queuedSpeakerIds: nextQueue,
+      relayStatus: "running",
+      lastError: null,
+    });
+    this.emit({ type: "room_updated", room: updated });
+    if (!this.activeExecutions.has(roomId)) {
+      this.launchRoomLoop(roomId);
+    }
+  }
+
+  public async continueRelay(roomId: string): Promise<RoomSummary> {
+    const room = this.db.getRoom(roomId);
+    if (!room) {
+      throw new Error(`未找到群聊: ${roomId}`);
+    }
+    const updated = this.db.updateRoomState(roomId, {
+      relayStatus: "running",
+      relayTurnCount: 0,
+      lastError: null,
+    });
+    this.emit({ type: "room_updated", room: updated });
+    if (!this.activeExecutions.has(roomId)) {
+      this.launchRoomLoop(roomId);
+    }
+    return updated;
+  }
+
+  public hardStopRelay(roomId: string): RoomSummary {
+    const activeExec = this.activeExecutions.get(roomId);
+    if (activeExec?.abortController) {
+      activeExec.abortController.abort();
+    }
+    this.activeExecutions.delete(roomId);
+
+    const messages = this.db.listMessages(roomId);
+    for (const msg of messages) {
+      if (msg.status === "streaming") {
+        const interrupted = this.db.updateMessage(msg.id, { status: "interrupted" });
+        this.emit({ type: "message_completed", roomId, message: interrupted });
+      }
+    }
+
+    const updated = this.db.updateRoomState(roomId, {
+      relayStatus: "idle",
+      activeSpeakerId: null,
+      queuedSpeakerIds: [],
+      pendingHostInterrupt: false,
+    });
+    this.emit({ type: "room_updated", room: updated });
+    return updated;
+  }
+
+  public async recoverFromError(
+    roomId: string,
+    input: {
+      mode: "retry" | "skip" | "swap_model";
+      providerId?: string;
+      model?: string;
+      persistBinding?: boolean;
+    },
+  ): Promise<RoomSummary> {
+    const room = this.db.getRoom(roomId);
+    if (!room || !room.lastError) {
+      throw new Error("当前群聊没有待恢复的异常状态");
+    }
+    const errorState = room.lastError;
+    let nextQueue: string[];
+    const transientOverrides = new Map<string, { providerId: string; model: string }>();
+
+    if (input.mode === "skip") {
+      nextQueue = [...errorState.remainingQueueIds];
+    } else {
+      nextQueue = [
+        errorState.failedAgentId,
+        ...errorState.remainingQueueIds.filter((agentId) => agentId !== errorState.failedAgentId),
+      ];
+      if (input.mode === "swap_model" && input.providerId && input.model) {
+        if (input.persistBinding) {
+          this.db.updateAgent(errorState.failedAgentId, {
+            providerId: input.providerId,
+            model: input.model,
+          });
+        } else {
+          transientOverrides.set(errorState.failedAgentId, {
+            providerId: input.providerId,
+            model: input.model,
+          });
+        }
+      }
+    }
+
+    const updated = this.db.updateRoomState(roomId, {
+      relayStatus: "running",
+      queuedSpeakerIds: nextQueue,
+      lastError: null,
+    });
+    this.emit({ type: "room_updated", room: updated });
+    this.launchRoomLoop(roomId, transientOverrides);
+    return updated;
+  }
+
+  public async regenerateLastAgentMessage(roomId: string): Promise<void> {
+    this.hardStopRelay(roomId);
+    const messages = this.db.listMessages(roomId);
+    const lastMsg = messages[messages.length - 1];
+    if (!lastMsg || lastMsg.senderType !== "agent") {
+      throw new Error("最后一条消息不是 Agent 发言，无法重新生成");
+    }
+    const targetAgentId = lastMsg.senderId;
+    this.db.truncateMessagesFromSeq(roomId, lastMsg.seq, true);
+    this.emit({ type: "messages_truncated", roomId, fromSeqInclusive: lastMsg.seq });
+    this.emit({
+      type: "artifacts_reloaded",
+      roomId,
+      artifacts: this.db.listArtifacts(roomId),
+    });
+    this.emit({
+      type: "summary_updated",
+      roomId,
+      summary: this.db.getLatestStageSummary(roomId),
+    });
+
+    const updated = this.db.updateRoomState(roomId, {
+      relayStatus: "running",
+      queuedSpeakerIds: [targetAgentId],
+      relayTurnCount: 0,
+      lastError: null,
+    });
+    this.emit({ type: "room_updated", room: updated });
+    this.launchRoomLoop(roomId);
+  }
+
+  public async rollbackToMessage(
+    roomId: string,
+    messageId: string,
+    options: { newHostContent?: string; rollbackArtifacts: boolean },
+  ): Promise<void> {
+    this.hardStopRelay(roomId);
+    const targetMsg = this.db.getMessage(messageId);
+    if (!targetMsg || targetMsg.roomId !== roomId) {
+      throw new Error("未找到目标消息节点");
+    }
+
+    this.db.truncateMessagesFromSeq(roomId, targetMsg.seq, options.rollbackArtifacts);
+    this.emit({ type: "messages_truncated", roomId, fromSeqInclusive: targetMsg.seq });
+    this.emit({
+      type: "artifacts_reloaded",
+      roomId,
+      artifacts: this.db.listArtifacts(roomId),
+    });
+    this.emit({
+      type: "summary_updated",
+      roomId,
+      summary: this.db.getLatestStageSummary(roomId),
+    });
+
+    const idleRoom = this.db.updateRoomState(roomId, {
+      relayStatus: "idle",
+      activeSpeakerId: null,
+      queuedSpeakerIds: [],
+      relayTurnCount: 0,
+      pendingHostInterrupt: false,
+      lastError: null,
+      touchUpdatedAt: true,
+    });
+    this.emit({ type: "room_updated", room: idleRoom });
+
+    if (options.newHostContent && options.newHostContent.trim().length > 0) {
+      await this.postHostMessage(roomId, options.newHostContent);
+    }
+  }
+
+  private launchRoomLoop(
+    roomId: string,
+    initialTransientOverrides?: Map<string, { providerId: string; model: string }>,
+  ): void {
+    if (this.activeExecutions.has(roomId)) {
+      return;
+    }
+    const executionState: ActiveRoomExecution = {
+      abortController: null,
+      transientModelOverrides: initialTransientOverrides ?? new Map(),
+    };
+    this.activeExecutions.set(roomId, executionState);
+
+    void this.runRoomLoop(roomId, executionState).finally(() => {
+      if (this.activeExecutions.get(roomId) === executionState) {
+        this.activeExecutions.delete(roomId);
+      }
+    });
+  }
+
+  private async runRoomLoop(roomId: string, executionState: ActiveRoomExecution): Promise<void> {
+    while (this.activeExecutions.get(roomId) === executionState) {
+      const room = this.db.getRoom(roomId);
+      if (!room) {
+        return;
+      }
+      const cast = this.db.getRoomCast(roomId);
+      if (cast.length === 0) {
+        const idleSummary = this.db.updateRoomState(roomId, {
+          relayStatus: "idle",
+          activeSpeakerId: null,
+          queuedSpeakerIds: [],
+          pendingHostInterrupt: false,
+        });
+        this.emit({ type: "room_updated", room: idleSummary });
+        return;
+      }
+
+      if (room.pendingHostInterrupt) {
+        const messages = this.db.listMessages(roomId);
+        const latestHostMessage = [...messages]
+          .reverse()
+          .find((message) => message.senderType === "host");
+        const freshQueue = latestHostMessage
+          ? this.expandMentionsToQueue(
+              latestHostMessage.mentions,
+              latestHostMessage.mentionAll,
+              cast,
+            )
+          : [];
+        const resetSummary = this.db.updateRoomState(roomId, {
+          pendingHostInterrupt: false,
+          queuedSpeakerIds: freshQueue,
+          relayTurnCount: 0,
+          relayStatus: "running",
+          activeSpeakerId: null,
+        });
+        this.emit({ type: "room_updated", room: resetSummary });
+        continue;
+      }
+
+      if (room.relayTurnCount >= room.maxRelayTurns) {
+        const pausedSummary = this.db.updateRoomState(roomId, {
+          relayStatus: "paused_limit",
+          activeSpeakerId: null,
+        });
+        this.emit({ type: "room_updated", room: pausedSummary });
+        await this.compactRoomHistoryIfNeeded(roomId, false);
+        return;
+      }
+
+      let currentQueue = room.queuedSpeakerIds.filter((agentId) =>
+        cast.some((member) => member.id === agentId),
+      );
+      let nextAgentId: string | null = currentQueue[0] ?? null;
+
+      if (nextAgentId) {
+        currentQueue = currentQueue.slice(1);
+      } else {
+        const messages = this.db.listMessages(roomId);
+        const moderatorConfig = this.resolveModeratorModel();
+        const controller = new AbortController();
+        executionState.abortController = controller;
+        const decision = await selectNextSpeakerByModerator({
+          room,
+          cast,
+          messages,
+          relayTurnCount: room.relayTurnCount,
+          provider: moderatorConfig.provider,
+          model: moderatorConfig.model,
+          signal: controller.signal,
+        });
+        executionState.abortController = null;
+
+        if (controller.signal.aborted || this.activeExecutions.get(roomId) !== executionState) {
+          return;
+        }
+
+        const refreshedRoom = this.db.getRoom(roomId);
+        if (refreshedRoom?.pendingHostInterrupt) {
+          continue;
+        }
+
+        if (decision.action === "yield" || !decision.nextAgentId) {
+          const doneSummary = this.db.updateRoomState(roomId, {
+            relayStatus: "idle",
+            activeSpeakerId: null,
+            queuedSpeakerIds: [],
+          });
+          this.emit({ type: "room_updated", room: doneSummary });
+          await this.compactRoomHistoryIfNeeded(roomId, false);
+          return;
+        }
+        nextAgentId = decision.nextAgentId;
+      }
+
+      const speakingAgent = cast.find((member) => member.id === nextAgentId);
+      if (!speakingAgent) {
+        this.db.updateRoomState(roomId, { queuedSpeakerIds: currentQueue });
+        continue;
+      }
+
+      const speakingSummary = this.db.updateRoomState(roomId, {
+        relayStatus: "running",
+        activeSpeakerId: speakingAgent.id,
+        queuedSpeakerIds: currentQueue,
+      });
+      this.emit({ type: "room_updated", room: speakingSummary });
+
+      const turnOutcome = await this.executeSingleAgentTurn(
+        roomId,
+        speakingAgent,
+        cast,
+        currentQueue,
+        executionState,
+      );
+
+      if (turnOutcome === "aborted" || turnOutcome === "paused_error") {
+        return;
+      }
+    }
+  }
+
+  private buildAgentTools(
+    roomId: string,
+    speakingAgent: Agent,
+    messageId: string,
+    signal: AbortSignal,
+    onCitation: (citation: WebCitation) => void,
+    onArtifactChange: (change: ArtifactChangeRef) => void,
+  ): {
+    tools: ToolDefinition[];
+    executeTool: (toolName: string, args: Record<string, unknown>) => Promise<string>;
+  } {
+    const tools: ToolDefinition[] = [
+      {
+        name: "create_artifact",
+        description: "在当前群聊中创建一份新的 Markdown 共享文档，用于沉淀结构化方案、结论或清单。",
+        parameters: {
+          type: "object",
+          properties: {
+            title: { type: "string", description: "共享文档标题" },
+            content: { type: "string", description: "完整 Markdown 正文内容" },
+            summary: { type: "string", description: "本次创建的简短说明" },
+          },
+          required: ["title", "content"],
+        },
+      },
+      {
+        name: "patch_artifact",
+        description:
+          "对当前群聊已有的共享文档进行局部精确替换修订（优先用于长文档，避免重写全文）。",
+        parameters: {
+          type: "object",
+          properties: {
+            artifactTitleOrId: { type: "string", description: "目标共享文档的 ID 或标题" },
+            targetText: { type: "string", description: "原文中需要被替换的精确片段" },
+            replacementText: { type: "string", description: "替换后的新 Markdown 片段" },
+            summary: { type: "string", description: "本次修订的一句话说明" },
+          },
+          required: ["artifactTitleOrId", "targetText", "replacementText"],
+        },
+      },
+      {
+        name: "rewrite_artifact",
+        description: "全量重写当前群聊中某份已有共享文档的完整 Markdown 内容。",
+        parameters: {
+          type: "object",
+          properties: {
+            artifactTitleOrId: { type: "string", description: "目标共享文档的 ID 或标题" },
+            content: { type: "string", description: "更新后的完整 Markdown 内容" },
+            summary: { type: "string", description: "本次重写说明" },
+          },
+          required: ["artifactTitleOrId", "content"],
+        },
+      },
+    ];
+
+    if (speakingAgent.allowWebSearch) {
+      tools.push(
+        {
+          name: "web_search",
+          description: "联网搜索外部公开事实、技术文档、竞品信息或最新进展。",
+          parameters: {
+            type: "object",
+            properties: {
+              query: { type: "string", description: "精准搜索关键词" },
+            },
+            required: ["query"],
+          },
+        },
+        {
+          name: "read_webpage",
+          description: "抓取并读取指定网页 URL 的正文纯文本内容。",
+          parameters: {
+            type: "object",
+            properties: {
+              url: { type: "string", description: "完整 http/https 链接" },
+            },
+            required: ["url"],
+          },
+        },
+      );
+    }
+
+    const executeTool = async (
+      toolName: string,
+      args: Record<string, unknown>,
+    ): Promise<string> => {
+      if (toolName === "create_artifact") {
+        const title = String(args.title ?? "未命名协作文档").trim();
+        const content = String(args.content ?? "");
+        const summary = String(args.summary ?? "创建共享文档");
+        const existing = this.db.findArtifactByTitleOrId(roomId, title);
+        if (existing) {
+          const { artifact, snapshot } = this.db.updateArtifactWithSnapshot({
+            artifactId: existing.id,
+            content,
+            authorType: "agent",
+            authorId: speakingAgent.id,
+            authorName: speakingAgent.name,
+            messageId,
+            action: "rewritten",
+            summary,
+          });
+          const changeRef: ArtifactChangeRef = {
+            artifactId: artifact.id,
+            artifactTitle: artifact.title,
+            snapshotId: snapshot.id,
+            version: snapshot.version,
+            action: "rewritten",
+            summary: snapshot.summary,
+          };
+          onArtifactChange(changeRef);
+          this.emit({ type: "artifact_updated", roomId, artifact, snapshot });
+          return `已更新同名共享文档《${artifact.title}》至 v${artifact.currentVersion}`;
+        }
+
+        const { artifact, snapshot } = this.db.createArtifactWithSnapshot({
+          roomId,
+          title,
+          content,
+          authorType: "agent",
+          authorId: speakingAgent.id,
+          authorName: speakingAgent.name,
+          messageId,
+          summary,
+        });
+        const changeRef: ArtifactChangeRef = {
+          artifactId: artifact.id,
+          artifactTitle: artifact.title,
+          snapshotId: snapshot.id,
+          version: snapshot.version,
+          action: "created",
+          summary: snapshot.summary,
+        };
+        onArtifactChange(changeRef);
+        this.emit({ type: "artifact_updated", roomId, artifact, snapshot });
+        return `已创建共享文档《${artifact.title}》(ID: ${artifact.id}, v1)`;
+      }
+
+      if (toolName === "patch_artifact") {
+        const identifier = String(args.artifactTitleOrId ?? "");
+        const targetText = String(args.targetText ?? "");
+        const replacementText = String(args.replacementText ?? "");
+        const summary = String(args.summary ?? "局部修订共享文档");
+        const existing = this.db.findArtifactByTitleOrId(roomId, identifier);
+        if (!existing) {
+          return `错误：未找到标题或 ID 为 "${identifier}" 的共享文档`;
+        }
+        if (!targetText || !existing.content.includes(targetText)) {
+          return `错误：在《${existing.title}》中未精确匹配到目标片段，请核对原文或改用 rewrite_artifact`;
+        }
+        const updatedContent = existing.content.replace(targetText, replacementText);
+        const { artifact, snapshot } = this.db.updateArtifactWithSnapshot({
+          artifactId: existing.id,
+          content: updatedContent,
+          authorType: "agent",
+          authorId: speakingAgent.id,
+          authorName: speakingAgent.name,
+          messageId,
+          action: "patched",
+          summary,
+        });
+        const changeRef: ArtifactChangeRef = {
+          artifactId: artifact.id,
+          artifactTitle: artifact.title,
+          snapshotId: snapshot.id,
+          version: snapshot.version,
+          action: "patched",
+          summary: snapshot.summary,
+        };
+        onArtifactChange(changeRef);
+        this.emit({ type: "artifact_updated", roomId, artifact, snapshot });
+        return `已成功局部修订《${artifact.title}》至 v${artifact.currentVersion}`;
+      }
+
+      if (toolName === "rewrite_artifact") {
+        const identifier = String(args.artifactTitleOrId ?? "");
+        const content = String(args.content ?? "");
+        const summary = String(args.summary ?? "重写共享文档");
+        const existing = this.db.findArtifactByTitleOrId(roomId, identifier);
+        if (!existing) {
+          const { artifact, snapshot } = this.db.createArtifactWithSnapshot({
+            roomId,
+            title: identifier || "协作共享文档",
+            content,
+            authorType: "agent",
+            authorId: speakingAgent.id,
+            authorName: speakingAgent.name,
+            messageId,
+            summary,
+          });
+          const changeRef: ArtifactChangeRef = {
+            artifactId: artifact.id,
+            artifactTitle: artifact.title,
+            snapshotId: snapshot.id,
+            version: snapshot.version,
+            action: "created",
+            summary: snapshot.summary,
+          };
+          onArtifactChange(changeRef);
+          this.emit({ type: "artifact_updated", roomId, artifact, snapshot });
+          return `未找到旧文档，已直接创建《${artifact.title}》v1`;
+        }
+
+        const { artifact, snapshot } = this.db.updateArtifactWithSnapshot({
+          artifactId: existing.id,
+          content,
+          authorType: "agent",
+          authorId: speakingAgent.id,
+          authorName: speakingAgent.name,
+          messageId,
+          action: "rewritten",
+          summary,
+        });
+        const changeRef: ArtifactChangeRef = {
+          artifactId: artifact.id,
+          artifactTitle: artifact.title,
+          snapshotId: snapshot.id,
+          version: snapshot.version,
+          action: "rewritten",
+          summary: snapshot.summary,
+        };
+        onArtifactChange(changeRef);
+        this.emit({ type: "artifact_updated", roomId, artifact, snapshot });
+        return `已全量更新《${artifact.title}》至 v${artifact.currentVersion}`;
+      }
+
+      if (toolName === "web_search") {
+        const query = String(args.query ?? "");
+        const settings = this.db.getSettings(false);
+        const citations = await executeWebSearch(query, settings, signal);
+        for (const citation of citations) {
+          onCitation(citation);
+        }
+        if (citations.length === 0) {
+          return `未检索到与 "${query}" 相关的外部网页结果，请结合已有专业知识谨慎作答。`;
+        }
+        return citations
+          .map(
+            (citation, index) =>
+              `[${index + 1}] ${citation.title}\nURL: ${citation.url}\n摘要: ${citation.snippet}`,
+          )
+          .join("\n\n");
+      }
+
+      if (toolName === "read_webpage") {
+        const url = String(args.url ?? "");
+        const page = await executeReadWebpage(url, signal);
+        onCitation({
+          title: page.title,
+          url: page.url,
+          snippet: page.content.slice(0, 240),
+        });
+        return `标题: ${page.title}\n正文摘录:\n${page.content}`;
+      }
+
+      return `未知工具: ${toolName}`;
+    };
+
+    return { tools, executeTool };
+  }
+
+  private async executeSingleAgentTurn(
+    roomId: string,
+    speakingAgent: Agent,
+    cast: Agent[],
+    remainingQueueBeforeTurn: string[],
+    executionState: ActiveRoomExecution,
+  ): Promise<"completed" | "aborted" | "paused_error"> {
+    const room = this.db.getRoom(roomId);
+    if (!room) {
+      return "aborted";
+    }
+
+    const transientOverride = executionState.transientModelOverrides.get(speakingAgent.id);
+
+    const { provider, model } = this.resolveProviderAndModel(
+      transientOverride?.providerId ?? speakingAgent.providerId,
+      transientOverride?.model ?? speakingAgent.model,
+    );
+    const modelLabel = `${provider.name} · ${model}`;
+
+    const priorMessages = this.db.listMessages(roomId);
+    const artifacts = this.db.listArtifacts(roomId);
+    const stageSummary = this.db.getLatestStageSummary(roomId);
+
+    const projected = buildFirstPersonContext({
+      room,
+      speakingAgent,
+      cast,
+      messages: priorMessages,
+      artifacts,
+      stageSummary,
+      hasArtifactTools: true,
+      hasWebTools: speakingAgent.allowWebSearch,
+    });
+
+    const streamingMessage = this.db.createMessage({
+      roomId,
+      senderType: "agent",
+      senderId: speakingAgent.id,
+      senderName: speakingAgent.name,
+      senderAvatar: speakingAgent.avatar,
+      senderColor: speakingAgent.color,
+      modelLabel,
+      content: "",
+      reasoning: "",
+      status: "streaming",
+    });
+    this.emit({ type: "message_created", roomId, message: streamingMessage });
+
+    const controller = new AbortController();
+    executionState.abortController = controller;
+
+    const otherNames = cast
+      .filter((member) => member.id !== speakingAgent.id)
+      .map((member) => member.name);
+    const guard = new ImpersonationStreamGuard(speakingAgent.name, otherNames);
+
+    let reasoningAcc = "";
+    const citationsAcc: WebCitation[] = [];
+    const artifactChangesAcc: ArtifactChangeRef[] = [];
+
+    const { tools, executeTool } = this.buildAgentTools(
+      roomId,
+      speakingAgent,
+      streamingMessage.id,
+      controller.signal,
+      (citation) => {
+        citationsAcc.push(citation);
+        this.emit({
+          type: "message_delta",
+          roomId,
+          messageId: streamingMessage.id,
+          citation,
+        });
+      },
+      (artifactChange) => {
+        artifactChangesAcc.push(artifactChange);
+        this.emit({
+          type: "message_delta",
+          roomId,
+          messageId: streamingMessage.id,
+          artifactChange,
+        });
+      },
+    );
+
+    try {
+      await streamAgentTurn({
+        provider,
+        model,
+        temperature: speakingAgent.temperature,
+        systemInstruction: projected.systemInstruction,
+        turns: projected.turns,
+        tools,
+        executeTool,
+        onContentDelta: (rawDelta) => {
+          const { safeDelta, impersonationDetected } = guard.push(rawDelta);
+          if (safeDelta.length > 0) {
+            this.emit({
+              type: "message_delta",
+              roomId,
+              messageId: streamingMessage.id,
+              contentDelta: safeDelta,
+            });
+          }
+          return impersonationDetected;
+        },
+        onReasoningDelta: (reasoningDelta) => {
+          reasoningAcc += reasoningDelta;
+          this.emit({
+            type: "message_delta",
+            roomId,
+            messageId: streamingMessage.id,
+            reasoningDelta,
+          });
+        },
+        signal: controller.signal,
+        demoContext: {
+          room,
+          speakingAgent,
+          cast,
+          messages: priorMessages,
+          artifacts,
+        },
+      });
+    } catch (error) {
+      executionState.abortController = null;
+      if (controller.signal.aborted || this.activeExecutions.get(roomId) !== executionState) {
+        return "aborted";
+      }
+
+      const flushedOnError = guard.flush();
+      if (!flushedOnError.finalContent && artifactChangesAcc.length === 0) {
+        this.db.deleteMessageById(streamingMessage.id);
+        this.emit({
+          type: "messages_truncated",
+          roomId,
+          fromSeqInclusive: streamingMessage.seq,
+        });
+      } else {
+        const partialSaved = this.db.updateMessage(streamingMessage.id, {
+          content: flushedOnError.finalContent,
+          reasoning: reasoningAcc,
+          citations: citationsAcc,
+          artifactChanges: artifactChangesAcc,
+          status: "interrupted",
+        });
+        this.emit({ type: "message_completed", roomId, message: partialSaved });
+      }
+
+      const errorText = error instanceof Error ? error.message : String(error);
+      const erroredRoom = this.db.updateRoomState(roomId, {
+        relayStatus: "paused_error",
+        activeSpeakerId: null,
+        queuedSpeakerIds: remainingQueueBeforeTurn,
+        lastError: {
+          failedAgentId: speakingAgent.id,
+          failedAgentName: speakingAgent.name,
+          errorMessage: errorText,
+          remainingQueueIds: remainingQueueBeforeTurn,
+          occurredAt: new Date().toISOString(),
+        },
+      });
+      this.emit({ type: "room_updated", room: erroredRoom });
+      return "paused_error";
+    }
+
+    executionState.abortController = null;
+    const flushed = guard.flush();
+    if (flushed.safeDelta.length > 0) {
+      this.emit({
+        type: "message_delta",
+        roomId,
+        messageId: streamingMessage.id,
+        contentDelta: flushed.safeDelta,
+      });
+    }
+
+    const finalContent =
+      flushed.finalContent ||
+      (artifactChangesAcc.length > 0
+        ? `已完成对共享文档《${artifactChangesAcc[artifactChangesAcc.length - 1]!.artifactTitle}》的更新。`
+        : "");
+
+    if (controller.signal.aborted || this.activeExecutions.get(roomId) !== executionState) {
+      const interruptedMsg = this.db.updateMessage(streamingMessage.id, {
+        content: finalContent,
+        reasoning: reasoningAcc,
+        citations: citationsAcc,
+        artifactChanges: artifactChangesAcc,
+        status: "interrupted",
+      });
+      this.emit({ type: "message_completed", roomId, message: interruptedMsg });
+      return "aborted";
+    }
+
+    const latestCast = this.db.getRoomCast(roomId);
+    const { mentionIds, mentionAll } = parseMentionsFromText(
+      finalContent,
+      latestCast,
+      speakingAgent.id,
+    );
+
+    const completedMsg = this.db.updateMessage(streamingMessage.id, {
+      content: finalContent,
+      reasoning: reasoningAcc,
+      mentions: mentionIds,
+      mentionAll,
+      citations: citationsAcc,
+      artifactChanges: artifactChangesAcc,
+      status: "complete",
+    });
+    this.emit({ type: "message_completed", roomId, message: completedMsg });
+
+    const refreshedRoom = this.db.getRoom(roomId);
+    if (!refreshedRoom) {
+      return "aborted";
+    }
+    if (refreshedRoom.pendingHostInterrupt) {
+      return "completed";
+    }
+
+    const newlyMentioned = this.expandMentionsToQueue(
+      mentionIds,
+      mentionAll,
+      latestCast,
+      speakingAgent.id,
+    );
+    const mergedQueue = [...refreshedRoom.queuedSpeakerIds];
+    for (const targetId of newlyMentioned) {
+      if (!mergedQueue.includes(targetId)) {
+        mergedQueue.push(targetId);
+      }
+    }
+
+    const nextRoomSummary = this.db.updateRoomState(roomId, {
+      activeSpeakerId: null,
+      queuedSpeakerIds: mergedQueue,
+      relayTurnCount: refreshedRoom.relayTurnCount + 1,
+      touchUpdatedAt: true,
+    });
+    this.emit({ type: "room_updated", room: nextRoomSummary });
+    return "completed";
+  }
+
+  public async compactRoomHistoryIfNeeded(
+    roomId: string,
+    forceManual: boolean,
+  ): Promise<StageSummary | null> {
+    const settings = this.db.getSettings(false);
+    const messages = this.db
+      .listMessages(roomId)
+      .filter((msg) => msg.status === "complete" && msg.content.trim().length > 0);
+    const existingSummary = this.db.getLatestStageSummary(roomId);
+    const summarizedUpTo = existingSummary?.upToSeq ?? 0;
+    const uncompacted = messages.filter((msg) => msg.seq > summarizedUpTo);
+
+    const minRequired = forceManual ? 4 : settings.contextSummaryThreshold;
+    const keepRecent = forceManual
+      ? Math.min(4, Math.floor(messages.length / 2))
+      : settings.recentVerbatimCount;
+
+    if (uncompacted.length < minRequired || messages.length <= keepRecent + 1) {
+      return existingSummary;
+    }
+
+    const sliceEndIndex = messages.length - keepRecent;
+    const toSummarize = messages.filter(
+      (msg, idx) => idx < sliceEndIndex && msg.seq > summarizedUpTo,
+    );
+    if (toSummarize.length === 0) {
+      return existingSummary;
+    }
+
+    const targetUpToSeq = toSummarize[toSummarize.length - 1]!.seq;
+    const moderatorConfig = this.resolveModeratorModel();
+
+    const transcriptBlock = toSummarize
+      .map((msg) => `[#${msg.seq} ${msg.senderName}]: ${msg.content.slice(0, 400)}`)
+      .join("\n");
+
+    let summaryBody = "";
+    if (moderatorConfig.provider.protocol !== "demo") {
+      try {
+        summaryBody = await generateQuickCompletion({
+          provider: moderatorConfig.provider,
+          model: moderatorConfig.model,
+          systemInstruction:
+            "你是多智能体群聊的上下文压缩器。请将给定的早期对话与既有摘要合并提炼为结构化「阶段摘要」（包含：1. 群主明确的目标与硬约束；2. 各角色已达成的关键共识；3. 尚未解决的核心分歧）。控制在 350 字以内，不要寒暄。",
+          userPrompt: `${
+            existingSummary ? `既有阶段摘要：\n${existingSummary.summaryText}\n\n` : ""
+          }新增归档对话（截至 #${targetUpToSeq}）：\n${transcriptBlock}`,
+          temperature: 0.2,
+        });
+      } catch {
+        summaryBody = "";
+      }
+    }
+
+    if (!summaryBody) {
+      const hostPoints = toSummarize
+        .filter((msg) => msg.senderType === "host")
+        .map((msg) => `- 群主诉求 (#${msg.seq}): ${msg.content.replace(/\s+/g, " ").slice(0, 90)}`);
+      const agentPoints = toSummarize
+        .filter((msg) => msg.senderType === "agent")
+        .slice(-5)
+        .map((msg) => `- ${msg.senderName} (#${msg.seq}): ${msg.content.replace(/\s+/g, " ").slice(0, 90)}`);
+      summaryBody = [
+        existingSummary ? `【前序脉络】\n${existingSummary.summaryText}` : "",
+        `【归档要点（截至 #${targetUpToSeq}）】`,
+        ...(hostPoints.length > 0 ? hostPoints : ["- 围绕群聊初始议题展开多轮推演"]),
+        ...agentPoints,
+      ]
+        .filter(Boolean)
+        .join("\n");
+    }
+
+    const saved = this.db.saveStageSummary(roomId, targetUpToSeq, summaryBody);
+    this.emit({ type: "summary_updated", roomId, summary: saved });
+    return saved;
+  }
+}

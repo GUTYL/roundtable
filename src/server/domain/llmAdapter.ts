@@ -1,0 +1,614 @@
+import type { Agent, Artifact, Message, ProviderConfig, Room } from "../../shared/types";
+import type { ProjectedTurn } from "./projection";
+
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface ToolCallRequest {
+  callId: string;
+  name: string;
+  argumentsJson: string;
+}
+
+export interface StreamTurnParams {
+  provider: ProviderConfig;
+  model: string;
+  temperature: number;
+  systemInstruction: string;
+  turns: ProjectedTurn[];
+  tools: ToolDefinition[];
+  executeTool: (name: string, args: Record<string, unknown>) => Promise<string>;
+  onContentDelta: (delta: string) => boolean | void;
+  onReasoningDelta: (delta: string) => void;
+  signal: AbortSignal;
+  demoContext?: {
+    room: Room;
+    speakingAgent: Agent;
+    cast: Agent[];
+    messages: Message[];
+    artifacts: Artifact[];
+  };
+}
+
+function safeJsonParse(raw: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+async function* readSseLines(
+  response: Response,
+  signal: AbortSignal,
+): AsyncGenerator<{ eventName: string; data: string }> {
+  if (!response.body) {
+    return;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let currentEvent = "message";
+  let dataLines: string[] = [];
+
+  try {
+    while (!signal.aborted) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? "";
+
+      for (const line of lines) {
+        if (line === "") {
+          if (dataLines.length > 0) {
+            yield { eventName: currentEvent, data: dataLines.join("\n") };
+            dataLines = [];
+          }
+          currentEvent = "message";
+        } else if (line.startsWith("event:")) {
+          currentEvent = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+    }
+    if (dataLines.length > 0) {
+      yield { eventName: currentEvent, data: dataLines.join("\n") };
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function streamOpenAiCompatible(params: StreamTurnParams): Promise<void> {
+  const endpoint = `${params.provider.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+  const apiMessages: Array<Record<string, unknown>> = [
+    { role: "system", content: params.systemInstruction },
+    ...params.turns.map((turn) => ({ role: turn.role, content: turn.content })),
+  ];
+
+  const openAiTools =
+    params.tools.length > 0
+      ? params.tools.map((tool) => ({
+          type: "function",
+          function: {
+            name: tool.name,
+            description: tool.description,
+            parameters: tool.parameters,
+          },
+        }))
+      : undefined;
+
+  for (let round = 0; round < 4; round += 1) {
+    if (params.signal.aborted) {
+      return;
+    }
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+    if (params.provider.apiKey.trim()) {
+      headers.Authorization = `Bearer ${params.provider.apiKey.trim()}`;
+    }
+
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: params.model,
+        temperature: params.temperature,
+        stream: true,
+        messages: apiMessages,
+        ...(openAiTools ? { tools: openAiTools } : {}),
+      }),
+      signal: params.signal,
+    });
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => "");
+      throw new Error(`${params.provider.name} 请求失败 (${response.status}): ${errText.slice(0, 240)}`);
+    }
+
+    let assistantContent = "";
+    const toolCallsByIndex = new Map<number, ToolCallRequest>();
+    let haltedEarly = false;
+
+    for await (const packet of readSseLines(response, params.signal)) {
+      if (packet.data === "[DONE]") {
+        break;
+      }
+      const parsed = safeJsonParse(packet.data);
+      const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
+      const firstChoice = choices[0] as Record<string, unknown> | undefined;
+      const delta = (firstChoice?.delta ?? {}) as Record<string, unknown>;
+
+      if (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) {
+        params.onReasoningDelta(delta.reasoning_content);
+      }
+      if (typeof delta.content === "string" && delta.content.length > 0) {
+        assistantContent += delta.content;
+        const stopRequested = params.onContentDelta(delta.content);
+        if (stopRequested === true) {
+          haltedEarly = true;
+          break;
+        }
+      }
+      if (Array.isArray(delta.tool_calls)) {
+        for (const rawToolDelta of delta.tool_calls) {
+          const toolDelta = rawToolDelta as Record<string, unknown>;
+          const idx = typeof toolDelta.index === "number" ? toolDelta.index : 0;
+          const existing = toolCallsByIndex.get(idx) ?? {
+            callId: typeof toolDelta.id === "string" ? toolDelta.id : `call_${idx}_${round}`,
+            name: "",
+            argumentsJson: "",
+          };
+          if (typeof toolDelta.id === "string" && toolDelta.id) {
+            existing.callId = toolDelta.id;
+          }
+          const fnObj = (toolDelta.function ?? {}) as Record<string, unknown>;
+          if (typeof fnObj.name === "string") {
+            existing.name += fnObj.name;
+          }
+          if (typeof fnObj.arguments === "string") {
+            existing.argumentsJson += fnObj.arguments;
+          }
+          toolCallsByIndex.set(idx, existing);
+        }
+      }
+    }
+
+    if (haltedEarly || toolCallsByIndex.size === 0) {
+      return;
+    }
+
+    const collectedCalls = Array.from(toolCallsByIndex.values()).filter((call) => call.name.length > 0);
+    if (collectedCalls.length === 0) {
+      return;
+    }
+
+    apiMessages.push({
+      role: "assistant",
+      content: assistantContent || null,
+      tool_calls: collectedCalls.map((call) => ({
+        id: call.callId,
+        type: "function",
+        function: {
+          name: call.name,
+          arguments: call.argumentsJson || "{}",
+        },
+      })),
+    });
+
+    for (const call of collectedCalls) {
+      const toolArgs = safeJsonParse(call.argumentsJson);
+      const toolResult = await params.executeTool(call.name, toolArgs);
+      apiMessages.push({
+        role: "tool",
+        tool_call_id: call.callId,
+        content: toolResult,
+      });
+    }
+  }
+}
+
+async function streamAnthropic(params: StreamTurnParams): Promise<void> {
+  const base = params.provider.baseUrl.replace(/\/+$/, "");
+  const endpoint = base.endsWith("/v1") ? `${base}/messages` : `${base}/v1/messages`;
+
+  const conversation: Array<Record<string, unknown>> = params.turns.map((turn) => ({
+    role: turn.role,
+    content: turn.content,
+  }));
+
+  const anthropicTools =
+    params.tools.length > 0
+      ? params.tools.map((tool) => ({
+          name: tool.name,
+          description: tool.description,
+          input_schema: tool.parameters,
+        }))
+      : undefined;
+
+  for (let round = 0; round < 4; round += 1) {
+    if (params.signal.aborted) {
+      return;
+    }
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": params.provider.apiKey.trim(),
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({
+        model: params.model,
+        max_tokens: 4096,
+        temperature: params.temperature,
+        system: params.systemInstruction,
+        stream: true,
+        messages: conversation,
+        ...(anthropicTools ? { tools: anthropicTools } : {}),
+      }),
+      signal: params.signal,
+    });
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => "");
+      throw new Error(`Anthropic 请求失败 (${response.status}): ${errText.slice(0, 240)}`);
+    }
+
+    const contentBlocks: Array<Record<string, unknown>> = [];
+    const toolBlocksByIndex = new Map<number, ToolCallRequest>();
+    let textBuffer = "";
+    let haltedEarly = false;
+
+    for await (const packet of readSseLines(response, params.signal)) {
+      const payload = safeJsonParse(packet.data);
+      const eventType = String(payload.type ?? packet.eventName);
+      if (eventType === "content_block_start") {
+        const idx = typeof payload.index === "number" ? payload.index : 0;
+        const block = (payload.content_block ?? {}) as Record<string, unknown>;
+        if (block.type === "tool_use") {
+          toolBlocksByIndex.set(idx, {
+            callId: String(block.id ?? `toolu_${idx}_${round}`),
+            name: String(block.name ?? ""),
+            argumentsJson: "",
+          });
+        }
+      } else if (eventType === "content_block_delta") {
+        const idx = typeof payload.index === "number" ? payload.index : 0;
+        const delta = (payload.delta ?? {}) as Record<string, unknown>;
+        if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+          params.onReasoningDelta(delta.thinking);
+        } else if (delta.type === "text_delta" && typeof delta.text === "string") {
+          textBuffer += delta.text;
+          const stopRequested = params.onContentDelta(delta.text);
+          if (stopRequested === true) {
+            haltedEarly = true;
+            break;
+          }
+        } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
+          const toolEntry = toolBlocksByIndex.get(idx);
+          if (toolEntry) {
+            toolEntry.argumentsJson += delta.partial_json;
+          }
+        }
+      }
+    }
+
+    if (haltedEarly || toolBlocksByIndex.size === 0) {
+      return;
+    }
+
+    if (textBuffer) {
+      contentBlocks.push({ type: "text", text: textBuffer });
+    }
+    const toolResults: Array<Record<string, unknown>> = [];
+    for (const call of toolBlocksByIndex.values()) {
+      const parsedInput = safeJsonParse(call.argumentsJson || "{}");
+      contentBlocks.push({
+        type: "tool_use",
+        id: call.callId,
+        name: call.name,
+        input: parsedInput,
+      });
+      const resultText = await params.executeTool(call.name, parsedInput);
+      toolResults.push({
+        type: "tool_result",
+        tool_use_id: call.callId,
+        content: resultText,
+      });
+    }
+
+    conversation.push({ role: "assistant", content: contentBlocks });
+    conversation.push({ role: "user", content: toolResults });
+  }
+}
+
+async function streamGemini(params: StreamTurnParams): Promise<void> {
+  const base = params.provider.baseUrl.replace(/\/+$/, "");
+  const keyParam = encodeURIComponent(params.provider.apiKey.trim());
+  const endpoint = `${base}/models/${encodeURIComponent(params.model)}:streamGenerateContent?alt=sse&key=${keyParam}`;
+
+  const contents: Array<Record<string, unknown>> = params.turns.map((turn) => ({
+    role: turn.role === "assistant" ? "model" : "user",
+    parts: [{ text: turn.content }],
+  }));
+
+  const geminiTools =
+    params.tools.length > 0
+      ? [
+          {
+            functionDeclarations: params.tools.map((tool) => ({
+              name: tool.name,
+              description: tool.description,
+              parameters: tool.parameters,
+            })),
+          },
+        ]
+      : undefined;
+
+  for (let round = 0; round < 4; round += 1) {
+    if (params.signal.aborted) {
+      return;
+    }
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: params.systemInstruction }] },
+        contents,
+        generationConfig: { temperature: params.temperature },
+        ...(geminiTools ? { tools: geminiTools } : {}),
+      }),
+      signal: params.signal,
+    });
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => "");
+      throw new Error(`Gemini 请求失败 (${response.status}): ${errText.slice(0, 240)}`);
+    }
+
+    const functionCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    let accumulatedText = "";
+    let haltedEarly = false;
+
+    for await (const packet of readSseLines(response, params.signal)) {
+      const payload = safeJsonParse(packet.data);
+      const candidates = Array.isArray(payload.candidates) ? payload.candidates : [];
+      const firstCandidate = candidates[0] as Record<string, unknown> | undefined;
+      const contentObj = (firstCandidate?.content ?? {}) as Record<string, unknown>;
+      const parts = Array.isArray(contentObj.parts) ? contentObj.parts : [];
+      for (const rawPart of parts) {
+        const part = rawPart as Record<string, unknown>;
+        if (part.thought === true && typeof part.text === "string") {
+          params.onReasoningDelta(part.text);
+        } else if (typeof part.text === "string" && part.text.length > 0) {
+          accumulatedText += part.text;
+          const stopRequested = params.onContentDelta(part.text);
+          if (stopRequested === true) {
+            haltedEarly = true;
+            break;
+          }
+        } else if (part.functionCall && typeof part.functionCall === "object") {
+          const fnCall = part.functionCall as Record<string, unknown>;
+          functionCalls.push({
+            name: String(fnCall.name ?? ""),
+            args:
+              fnCall.args && typeof fnCall.args === "object"
+                ? (fnCall.args as Record<string, unknown>)
+                : {},
+          });
+        }
+      }
+      if (haltedEarly) {
+        break;
+      }
+    }
+
+    if (haltedEarly || functionCalls.length === 0) {
+      return;
+    }
+
+    const modelParts: Array<Record<string, unknown>> = [];
+    if (accumulatedText) {
+      modelParts.push({ text: accumulatedText });
+    }
+    const responseParts: Array<Record<string, unknown>> = [];
+    for (const call of functionCalls) {
+      modelParts.push({ functionCall: { name: call.name, args: call.args } });
+      const resultText = await params.executeTool(call.name, call.args);
+      responseParts.push({
+        functionResponse: {
+          name: call.name,
+          response: { result: resultText },
+        },
+      });
+    }
+    contents.push({ role: "model", parts: modelParts });
+    contents.push({ role: "user", parts: responseParts });
+  }
+}
+
+async function sleepMs(durationMs: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || durationMs <= 0) {
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, durationMs);
+    signal.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      { once: true },
+    );
+  });
+}
+
+async function streamDemoSimulator(params: StreamTurnParams): Promise<void> {
+  const ctx = params.demoContext;
+  const agentName = ctx?.speakingAgent.name ?? "顾问";
+  const agentTitle = ctx?.speakingAgent.title ?? "专家";
+  const roomTopic = ctx?.room.topic ?? "当前议题";
+  const peers = (ctx?.cast ?? []).filter((member) => member.id !== ctx?.speakingAgent.id);
+  const latestMessage = ctx?.messages[ctx.messages.length - 1];
+  const latestSpeaker = latestMessage
+    ? latestMessage.senderType === "host"
+      ? "群主"
+      : latestMessage.senderName
+    : "群主";
+  const latestSnippet = latestMessage
+    ? latestMessage.content.replace(/\s+/g, " ").slice(0, 80)
+    : roomTopic;
+
+  const reasoningText = `正在以「${agentTitle}」视角审视${latestSpeaker}刚提出的要点（“${latestSnippet}”），结合议题「${roomTopic.slice(0, 40)}」筛选最具增量价值的切入点与协作交棒对象……`;
+  for (const segment of reasoningText.match(/.{1,12}/g) ?? []) {
+    if (params.signal.aborted) {
+      return;
+    }
+    params.onReasoningDelta(segment);
+    await sleepMs(12, params.signal);
+  }
+
+  const wantsDocAction =
+    params.tools.some((tool) => tool.name === "create_artifact") &&
+    ctx &&
+    (agentTitle.includes("主笔") ||
+      agentTitle.includes("架构") ||
+      /文档|方案|草案|沉淀|整理|总结/.test(latestSnippet)) &&
+    ctx.artifacts.length === 0 &&
+    ctx.messages.length >= 2;
+
+  const wantsDocPatch =
+    params.tools.some((tool) => tool.name === "patch_artifact") &&
+    ctx &&
+    ctx.artifacts.length > 0 &&
+    (agentTitle.includes("挑刺") || agentTitle.includes("主笔") || /补充|修订|更新文档/.test(latestSnippet));
+
+  if (wantsDocAction && ctx) {
+    await params.executeTool("create_artifact", {
+      title: `${ ctx.room.title } · 协作方案草案`,
+      summary: `由 ${agentName} 建立初始结构化方案框架`,
+      content: [
+        `# ${ctx.room.title} · 方案草案`,
+        "",
+        `## 1. 议题目标`,
+        `- ${roomTopic}`,
+        "",
+        `## 2. 核心设计主张`,
+        `- **最小闭环优先**：围绕核心场景收敛首版边界，拒绝早期过度耦合。`,
+        `- **关键约束**：由 ${agentName}（${agentTitle}）基于前序群内讨论初步梳理。`,
+        "",
+        `## 3. 待决风险与防线`,
+        `- 待风控与各领域视角进一步补充验证。`,
+      ].join("\n"),
+    });
+  } else if (wantsDocPatch && ctx && ctx.artifacts[0]) {
+    const targetDoc = ctx.artifacts[0];
+    const anchor = `- 待风控与各领域视角进一步补充验证。`;
+    if (targetDoc.content.includes(anchor)) {
+      await params.executeTool("patch_artifact", {
+        artifactTitleOrId: targetDoc.id,
+        targetText: anchor,
+        replacementText: `- **${agentName}（${agentTitle}）补充**：需明确异常降级路径、边界输入校验与关键指标观测点。`,
+        summary: `${agentName} 补充了风险防线与验收要点`,
+      });
+    }
+  }
+
+  let responseBody = "";
+  const architectPeer = peers.find((peer) => peer.title.includes("架构"));
+  const redTeamPeer = peers.find((peer) => peer.title.includes("挑刺") || peer.title.includes("红队"));
+  const scribePeer = peers.find((peer) => peer.title.includes("主笔"));
+  const fallbackPeer = peers[0];
+
+  if (agentTitle.includes("产品")) {
+    const nextTarget = architectPeer ?? fallbackPeer;
+    responseBody = `从用户核心价值与 MVP 边界来看，围绕「${roomTopic.slice(0, 36)}」，我建议先把首期目标收敛在**高频主路径的确定性体验**上，砍掉非核心外围配置。\n\n具体回应 ${latestSpeaker} 刚才提到的方向：我们需要明确“用户前 3 分钟如何感知到价值闭环”，而不是一上来堆砌复杂概念。${nextTarget ? `@${nextTarget.name} 从落地复杂度与模块拆分来看，哪一块是当前的硬骨头？` : ""}`;
+  } else if (agentTitle.includes("架构")) {
+    const nextTarget = redTeamPeer ?? fallbackPeer;
+    responseBody = `落到工程架构与状态边界上，针对「${roomTopic.slice(0, 36)}」，核心在于把**状态所有权与并发边界**划清楚：写入与控制流保持单通道串行确定性，读取与展示走实时流式订阅，避免引入隐式分布式状态同步。${wantsDocAction ? "\n\n我已经把核心架构骨架建入了右侧共享文档。" : ""}${nextTarget ? `\n\n@${nextTarget.name} 请重点审视这套边界下最可能被打穿的失败场景。` : ""}`;
+  } else if (agentTitle.includes("挑刺") || agentTitle.includes("红队")) {
+    const nextTarget = scribePeer ?? peers.find((peer) => peer.id !== latestMessage?.senderId);
+    responseBody = `我直接泼一盆冷水指出两个隐患：\n1. **异常恢复盲区**：当外部依赖超时或输入歧义时，如果缺少显式暂停与回退机制，整条链路会直接卡死。\n2. **复杂度膨胀风险**：如果不在入口处做强约束，边缘特例会迅速腐蚀主流程。${wantsDocPatch ? "\n\n我已将对应的风险防线增补进共享文档。" : ""}${nextTarget && (ctx?.room.relayTurnCount ?? 0) < 2 ? `\n\n@${nextTarget.name} 建议把上述约束纳入最终收敛结论。` : "\n\n建议群主拍板确认我们对上述两项风险的容忍边界。"}`;
+  } else if (agentTitle.includes("主笔")) {
+    responseBody = `综合在场各位的交锋，目前我们已经形成两条清晰共识与一项待群主定夺的取舍：\n- **已收敛共识**：优先跑通核心价值闭环，底层保持清晰单向状态流并内置异常兜底。\n- **待群主决策**：首期范围是极致精简快发，还是同步补齐高级扩展能力。${wantsDocAction || wantsDocPatch ? "\n\n相关结构化要点已同步沉淀至右侧共享文档，供随时审阅修订。" : ""}`;
+  } else {
+    responseBody = `站在「${agentTitle}」的维度补充一点关键增量：针对 ${latestSpeaker} 关注的议题，我们应当把评判标准量化为可验证的具体场景指标，确保每一步改动都有正向反馈闭环，避免陷入抽象概念争论。`;
+  }
+
+  const chunks = responseBody.match(/.{1,8}/gs) ?? [responseBody];
+  for (const chunk of chunks) {
+    if (params.signal.aborted) {
+      return;
+    }
+    const stopRequested = params.onContentDelta(chunk);
+    if (stopRequested === true) {
+      return;
+    }
+    await sleepMs(16, params.signal);
+  }
+}
+
+export async function streamAgentTurn(params: StreamTurnParams): Promise<void> {
+  if (params.provider.protocol === "demo") {
+    await streamDemoSimulator(params);
+    return;
+  }
+  if (params.provider.protocol === "anthropic") {
+    await streamAnthropic(params);
+    return;
+  }
+  if (params.provider.protocol === "gemini") {
+    await streamGemini(params);
+    return;
+  }
+  await streamOpenAiCompatible(params);
+}
+
+export async function generateQuickCompletion(params: {
+  provider: ProviderConfig;
+  model: string;
+  systemInstruction: string;
+  userPrompt: string;
+  temperature?: number;
+  signal?: AbortSignal;
+}): Promise<string> {
+  if (params.provider.protocol === "demo") {
+    return "";
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 20000);
+  if (params.signal) {
+    params.signal.addEventListener("abort", () => controller.abort(), { once: true });
+  }
+
+  let collected = "";
+  try {
+    await streamAgentTurn({
+      provider: params.provider,
+      model: params.model,
+      temperature: params.temperature ?? 0.2,
+      systemInstruction: params.systemInstruction,
+      turns: [{ role: "user", content: params.userPrompt }],
+      tools: [],
+      executeTool: async () => "",
+      onContentDelta: (delta) => {
+        collected += delta;
+      },
+      onReasoningDelta: () => {},
+      signal: controller.signal,
+    });
+    return collected.trim();
+  } finally {
+    clearTimeout(timeout);
+  }
+}

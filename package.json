@@ -1,0 +1,12 @@
+{
+  "name": "roundtable",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:client": "bun build src/client/main.ts --outfile public/app.js --target browser",
+    "start": "bun run build:client && bun run src/server/index.ts",
+    "dev": "bun run build:client && bun --watch run src/server/index.ts",
+    "test": "bun test"
+  }
+}
