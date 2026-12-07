@@ -3,6 +3,7 @@ import type {
   Artifact,
   ArtifactSnapshot,
   CastRecommendationResult,
+  DiscussionMode,
   GlobalSettings,
   Message,
   ProviderConfig,
@@ -52,6 +53,31 @@ export const apiClient = {
     enabled: boolean;
   }): Promise<{ providers: ProviderConfig[] }> {
     return requestJson("/api/providers", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  fetchProviderModels(payload: {
+    id?: string;
+    protocol: ProviderConfig["protocol"];
+    baseUrl: string;
+    apiKey?: string;
+  }): Promise<{ models: string[] }> {
+    return requestJson("/api/providers/fetch-models", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  testProviderConnection(payload: {
+    id?: string;
+    protocol: ProviderConfig["protocol"];
+    baseUrl: string;
+    apiKey?: string;
+    model?: string;
+  }): Promise<{ ok: boolean; model: string; latencyMs: number; replyPreview: string }> {
+    return requestJson("/api/providers/test", {
       method: "POST",
       body: JSON.stringify(payload),
     });
@@ -109,6 +135,7 @@ export const apiClient = {
   createRoom(payload: {
     title: string;
     topic: string;
+    discussionMode?: DiscussionMode;
     maxRelayTurns?: number;
     rosterAgentIds: string[];
     ephemeralAgents: Array<Partial<Agent>>;
@@ -131,7 +158,12 @@ export const apiClient = {
 
   updateRoom(
     roomId: string,
-    patch: { title?: string; topic?: string; maxRelayTurns?: number },
+    patch: {
+      title?: string;
+      topic?: string;
+      discussionMode?: DiscussionMode;
+      maxRelayTurns?: number;
+    },
   ): Promise<{ room: RoomSummary }> {
     return requestJson(`/api/rooms/${encodeURIComponent(roomId)}`, {
       method: "PATCH",
@@ -235,6 +267,16 @@ export const apiClient = {
   compactRoom(roomId: string): Promise<{ stageSummary: StageSummary | null }> {
     return requestJson(`/api/rooms/${encodeURIComponent(roomId)}/compact`, {
       method: "POST",
+    });
+  },
+
+  forkRoom(
+    roomId: string,
+    payload: { upToMessageId?: string; title?: string; initialMessage?: string },
+  ): Promise<{ room: RoomSummary }> {
+    return requestJson(`/api/rooms/${encodeURIComponent(roomId)}/fork`, {
+      method: "POST",
+      body: JSON.stringify(payload),
     });
   },
 

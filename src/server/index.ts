@@ -9,12 +9,14 @@ const projectRoot = resolve(currentDir, "../..");
 const dbPath = process.env.ROUNDTABLE_DB_PATH ?? resolve(projectRoot, "data/roundtable.sqlite");
 const publicDir = resolve(projectRoot, "public");
 const port = Number(process.env.PORT ?? 3456);
+const hostname = process.env.HOST ?? "0.0.0.0";
 
 const db = new AppDatabase(dbPath);
 const relay = new RelayEngine(db);
 const handler = createAppHandler({ db, relay, publicDir });
 
 const server = Bun.serve({
+  hostname,
   port,
   idleTimeout: 255,
   fetch: handler,

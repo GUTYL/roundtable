@@ -8,6 +8,128 @@ export interface ProjectedTurn {
 export interface ProjectedContext {
   systemInstruction: string;
   turns: ProjectedTurn[];
+  phaseTag?: string;
+  isBlindCouncil: boolean;
+}
+
+export interface TurnPhaseInfo {
+  isBlindCouncil: boolean;
+  isCouncilSynthesis: boolean;
+  phaseTag?: string;
+  lastHostSeq: number;
+}
+
+export function resolveTurnPhase(params: {
+  room: Room;
+  speakingAgent: Agent;
+  cast: Agent[];
+  messages: Message[];
+}): TurnPhaseInfo {
+  const { room, speakingAgent, cast, messages } = params;
+  const validMessages = messages.filter(
+    (msg) => msg.status === "complete" || msg.status === "interrupted",
+  );
+  let lastHostMsg: Message | null = null;
+  for (let i = validMessages.length - 1; i >= 0; i -= 1) {
+    if (validMessages[i]!.senderType === "host") {
+      lastHostMsg = validMessages[i]!;
+      break;
+    }
+  }
+  const lastHostSeq = lastHostMsg?.seq ?? 0;
+  const postHostAgentMsgs = validMessages.filter(
+    (msg) => msg.seq > lastHostSeq && msg.senderType === "agent",
+  );
+
+  const hasTargetedHostMention = Boolean(
+    lastHostMsg &&
+      !lastHostMsg.mentionAll &&
+      lastHostMsg.mentions.length > 0 &&
+      lastHostMsg.mentions.length < cast.length,
+  );
+
+  if (room.discussionMode === "council" && cast.length >= 2 && !hasTargetedHostMention) {
+    const dedicatedScribe =
+      cast.find((member) => member.title.includes("主笔") || member.id === "agent-scribe") ?? null;
+    const spokenIds = new Set(postHostAgentMsgs.map((msg) => msg.senderId));
+
+    if (dedicatedScribe) {
+      if (speakingAgent.id !== dedicatedScribe.id && !spokenIds.has(speakingAgent.id)) {
+        return {
+          isBlindCouncil: true,
+          isCouncilSynthesis: false,
+          phaseTag: "独立盲答",
+          lastHostSeq,
+        };
+      }
+      if (speakingAgent.id === dedicatedScribe.id && postHostAgentMsgs.length > 0) {
+        return {
+          isBlindCouncil: false,
+          isCouncilSynthesis: true,
+          phaseTag: "合议裁定",
+          lastHostSeq,
+        };
+      }
+    } else if (!spokenIds.has(speakingAgent.id)) {
+      return {
+        isBlindCouncil: true,
+        isCouncilSynthesis: false,
+        phaseTag: "独立盲答",
+        lastHostSeq,
+      };
+    } else {
+      return {
+        isBlindCouncil: false,
+        isCouncilSynthesis: true,
+        phaseTag: "合议裁定",
+        lastHostSeq,
+      };
+    }
+  }
+
+  if (room.discussionMode === "debate") {
+    const isSynthesizer =
+      (speakingAgent.title.includes("主笔") || speakingAgent.id === "agent-scribe") &&
+      postHostAgentMsgs.length >= 2;
+    if (isSynthesizer) {
+      return {
+        isBlindCouncil: false,
+        isCouncilSynthesis: false,
+        phaseTag: "辩论收敛",
+        lastHostSeq,
+      };
+    }
+    const isNaturalChallenger = /红队|挑刺|风控|安全|审计|合规|商业|成本/.test(speakingAgent.title);
+    const nonScribeCast = cast.filter(
+      (member) => !member.title.includes("主笔") && member.id !== "agent-scribe",
+    );
+    const hasExplicitChallenger = nonScribeCast.some((member) =>
+      /红队|挑刺|风控|安全|审计|合规|商业|成本/.test(member.title),
+    );
+    const castIdx = nonScribeCast.findIndex((member) => member.id === speakingAgent.id);
+    const isConSide = hasExplicitChallenger ? isNaturalChallenger : castIdx % 2 === 1;
+    return {
+      isBlindCouncil: false,
+      isCouncilSynthesis: false,
+      phaseTag: isConSide ? "反方质询" : "正方建构",
+      lastHostSeq,
+    };
+  }
+
+  if (room.discussionMode === "round_robin") {
+    return {
+      isBlindCouncil: false,
+      isCouncilSynthesis: false,
+      phaseTag: "轮询表态",
+      lastHostSeq,
+    };
+  }
+
+  return {
+    isBlindCouncil: false,
+    isCouncilSynthesis: false,
+    lastHostSeq,
+  };
 }
 
 export function buildFirstPersonContext(params: {
@@ -31,6 +153,8 @@ export function buildFirstPersonContext(params: {
     hasWebTools,
   } = params;
 
+  const turnPhase = resolveTurnPhase({ room, speakingAgent, cast, messages });
+
   const otherCastLines = cast
     .filter((member) => member.id !== speakingAgent.id)
     .map(
@@ -39,14 +163,23 @@ export function buildFirstPersonContext(params: {
     )
     .join("\n");
 
+  const MAX_TOTAL_ARTIFACT_CHARS = 24000;
+  const MAX_SINGLE_ARTIFACT_CHARS = 10000;
+  const totalArtifactChars = artifacts.reduce((sum, item) => sum + item.content.length, 0);
+  const shouldTruncateLargeArtifacts = totalArtifactChars > MAX_TOTAL_ARTIFACT_CHARS;
+
   const artifactSection =
     artifacts.length === 0
       ? "当前群聊尚无共享文档。"
       : artifacts
-          .map(
-            (artifact) =>
-              `### 《${artifact.title}》 (ID: ${artifact.id}, v${artifact.currentVersion}, 最近更新: ${artifact.updatedByName})\n\`\`\`markdown\n${artifact.content}\n\`\`\``,
-          )
+          .map((artifact) => {
+            const overBudget =
+              shouldTruncateLargeArtifacts && artifact.content.length > MAX_SINGLE_ARTIFACT_CHARS;
+            const renderedContent = overBudget
+              ? `${artifact.content.slice(0, MAX_SINGLE_ARTIFACT_CHARS)}\n\n…（文档全文共 ${artifact.content.length} 字符，此处已截断预览；如需精准编辑后半部分，请先调用 read_artifact 读取全文）`
+              : artifact.content;
+            return `### 《${artifact.title}》 (ID: ${artifact.id}, v${artifact.currentVersion}, 最近更新: ${artifact.updatedByName})\n\`\`\`markdown\n${renderedContent}\n\`\`\``;
+          })
           .join("\n\n");
 
   const summarySection = stageSummary
@@ -56,13 +189,53 @@ export function buildFirstPersonContext(params: {
   const toolGuidanceLines: string[] = [];
   if (hasArtifactTools) {
     toolGuidanceLines.push(
-      "- 当讨论形成值得沉淀的方案、清单或架构结论时，可调用 `create_artifact` 新建共享文档，或优先调用 `patch_artifact` 对现有共享文档做局部精确修订（短文档也可用 `rewrite_artifact`）。调用工具后请在发言中简要说明你的核心改动或判断。",
+      "- 当讨论形成值得沉淀的方案、清单或架构结论时，可调用 `create_artifact` 新建共享文档，或优先调用 `patch_artifact` 对现有共享文档做局部精确修订（短文档也可用 `rewrite_artifact`，长文档截断时可先调用 `read_artifact` 查看全文）。调用工具后请在发言中简要说明你的核心改动或判断。",
     );
   }
   if (hasWebTools) {
     toolGuidanceLines.push(
       "- 当涉及外部事实、技术标准或竞品现状且不确定时，可调用 `web_search` 或 `read_webpage` 查证，切勿凭空编造。",
     );
+  }
+
+  const modeGuidanceLines: string[] = [];
+  if (turnPhase.isBlindCouncil) {
+    modeGuidanceLines.push(
+      "",
+      "## 当前讨论机制：议会独立盲答阶段（Blind First-Opinion）",
+      "- 本轮采用「先独立盲答、后合议裁定」机制，系统已暂时屏蔽同轮其他角色的回答，以彻底消除群体锚定与从众效应。",
+      `- 请完全立足「${speakingAgent.title}」的独立专业判断直击核心问题，鲜明给出你的方案主张、关键论据与边界条件。`,
+      "- 盲答阶段请勿使用 @ 点名其他角色，待全员盲答完毕后将自动进入公开交叉评议与主笔收敛阶段。",
+    );
+  } else if (turnPhase.isCouncilSynthesis) {
+    modeGuidanceLines.push(
+      "",
+      "## 当前讨论机制：议会交叉评议与合议裁定阶段（Council Synthesis）",
+      "- 前序在场角色已在互不可见的「独立盲答」状态下各自提交了无锚定判断，你现在可以看到全部盲答原文。",
+      "- 请你承担本轮合议收敛职责：1) 提炼各方不谋而合的「高置信真共识」；2) 尖锐点出各方观点冲突的「核心分歧与隐含前提差异」；3) 给出综合权衡建议或供群主拍板的决策选项，并在合适时将结构化结论创建或更新至共享文档。",
+    );
+  } else if (room.discussionMode === "debate") {
+    if (turnPhase.phaseTag === "辩论收敛") {
+      modeGuidanceLines.push(
+        "",
+        "## 当前讨论机制：红蓝辩论收敛阶段",
+        "- 前序角色已完成多轮正反交锋。请客观梳理正反双方最有说服力的论据、已被证伪的假设以及核心权衡矩阵，整理进共享文档或供群主最终裁决。",
+      );
+    } else if (turnPhase.phaseTag === "反方质询") {
+      modeGuidanceLines.push(
+        "",
+        "## 当前讨论机制：红蓝对抗辩论 · 反方（红队质询立场）",
+        "- 你在本轮担任【反方 / 压力质询官】，严禁和稀泥式的折中附和。",
+        "- 请专门瞄准前序正方方案的隐性假设、极端失败边界、成本失控点或安全盲区发起硬核反例质询，并提出必须满足的底线防线。",
+      );
+    } else {
+      modeGuidanceLines.push(
+        "",
+        "## 当前讨论机制：红蓝对抗辩论 · 正方（方案建构与抗辩立场）",
+        "- 你在本轮担任【正方 / 方案建构与抗辩者】，严禁空泛妥协。",
+        "- 若尚无具体方案，请给出主张鲜明、边界清晰的可行方案；若前序反方提出了尖锐质疑，请正面拆解其反例，给出具体的工程/业务应对防线或取舍依据。",
+      );
+    }
   }
 
   const systemInstruction = [
@@ -86,6 +259,7 @@ export function buildFirstPersonContext(params: {
     `3. 拒绝无效客套与空洞附和（不要说“我非常同意楼上的观点”），直奔增量洞察、具体分歧、边界反例或落地动作。`,
     `4. 如需向同群其他角色追问或交棒，请在正文中准确使用「@角色名」（必须严格匹配在场阵容中的名字）。`,
     ...toolGuidanceLines,
+    ...modeGuidanceLines,
   ]
     .filter((segment) => segment !== "")
     .join("\n");
@@ -95,7 +269,12 @@ export function buildFirstPersonContext(params: {
     (message) =>
       message.seq > cutoffSeq &&
       message.content.trim().length > 0 &&
-      (message.status === "complete" || message.status === "interrupted"),
+      (message.status === "complete" || message.status === "interrupted") &&
+      !(
+        turnPhase.isBlindCouncil &&
+        message.seq > turnPhase.lastHostSeq &&
+        message.senderType !== "host"
+      ),
   );
 
   const rawTurns: ProjectedTurn[] = [];
@@ -150,6 +329,8 @@ export function buildFirstPersonContext(params: {
   return {
     systemInstruction,
     turns: mergedTurns,
+    phaseTag: turnPhase.phaseTag,
+    isBlindCouncil: turnPhase.isBlindCouncil,
   };
 }
 
@@ -166,12 +347,26 @@ export class ImpersonationStreamGuard {
     const namesToBlock = Array.from(new Set([...otherSpeakerNames, "群主"])).filter(
       (speakerName) => speakerName !== selfName && speakerName.trim().length > 0,
     );
-    this.forbiddenPatterns = namesToBlock.map((speakerName) => {
+    this.forbiddenPatterns = [];
+    for (const speakerName of namesToBlock) {
       const escaped = speakerName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp(
-        `(?:^|\\n)\\s*(?:\\*\\*)?(?:\\[${escaped}(?:（[^）]*）)?\\]|${escaped})\\s*(?:\\*\\*)?[:：]`,
+      // 1. Bracketed transcript header (e.g. `[林岚]:`, `[林岚（产品负责人）]:`, `**[群主]**:`)
+      this.forbiddenPatterns.push(
+        new RegExp(
+          `(?:^|\\n)[ \\t]*(?:\\*\\*)?\\[${escaped}(?:（[^）\\n]*）|\\([^)\\n]*\\))?\\][ \\t]*(?:\\*\\*)?[:：]`,
+        ),
       );
-    });
+      // 2. Unbracketed `角色名（头衔）：` header at line start
+      this.forbiddenPatterns.push(
+        new RegExp(`(?:^|\\n)[ \\t]*${escaped}（[^）\\n]{1,24}）[ \\t]*[:：]`),
+      );
+      // 3. Standalone dialogue paragraph starting with `角色名：我/咱们/同意/反对/补充...` (avoids false positives on `**林岚**：负责需求` or `- 林岚：...`)
+      this.forbiddenPatterns.push(
+        new RegExp(
+          `(?:^|\\n[ \\t]*\\n)[ \\t]*${escaped}[ \\t]*[:：][ \\t]*(?:[“"「]?\\s*(?:我|咱们|本人|作为|完全同意|非常赞同|同意|反对|补充一点|针对|站在))`,
+        ),
+      );
+    }
   }
 
   public push(chunk: string): { safeDelta: string; impersonationDetected: boolean } {

@@ -1,5 +1,20 @@
 export type ModelProtocol = "openai" | "anthropic" | "gemini" | "demo";
 
+export const BUILTIN_PROVIDER_IDS = [
+  "openai",
+  "anthropic",
+  "gemini",
+  "deepseek",
+  "qwen",
+  "kimi",
+  "zhipu",
+  "siliconflow",
+  "xai",
+  "openrouter",
+  "ollama",
+  "demo",
+] as const;
+
 export interface ProviderConfig {
   id: string;
   name: string;
@@ -47,6 +62,7 @@ export interface Agent {
 }
 
 export type RelayStatus = "idle" | "running" | "paused_limit" | "paused_error";
+export type DiscussionMode = "free" | "council" | "debate" | "round_robin";
 
 export interface RelayErrorState {
   failedAgentId: string;
@@ -60,11 +76,13 @@ export interface Room {
   id: string;
   title: string;
   topic: string;
+  discussionMode: DiscussionMode;
   maxRelayTurns: number;
   relayStatus: RelayStatus;
   activeSpeakerId: string | null;
   queuedSpeakerIds: string[];
   relayTurnCount: number;
+  moderatorNote: string | null;
   pendingHostInterrupt: boolean;
   lastError: RelayErrorState | null;
   createdAt: string;
@@ -97,6 +115,12 @@ export interface ArtifactChangeRef {
 export type SenderType = "host" | "agent" | "artifact_notice";
 export type MessageStatus = "streaming" | "complete" | "interrupted";
 
+export interface MessageMeta {
+  latencyMs?: number;
+  tokenCount?: number;
+  phaseTag?: string;
+}
+
 export interface Message {
   id: string;
   roomId: string;
@@ -113,6 +137,7 @@ export interface Message {
   mentionAll: boolean;
   citations: WebCitation[];
   artifactChanges: ArtifactChangeRef[];
+  meta?: MessageMeta;
   status: MessageStatus;
   createdAt: string;
 }
@@ -176,6 +201,7 @@ export type ServerEvent =
       artifactChange?: ArtifactChangeRef;
     }
   | { type: "message_completed"; roomId: string; message: Message }
+  | { type: "message_deleted"; roomId: string; messageId: string }
   | { type: "messages_truncated"; roomId: string; fromSeqInclusive: number }
   | { type: "artifact_updated"; roomId: string; artifact: Artifact; snapshot: ArtifactSnapshot }
   | { type: "artifacts_reloaded"; roomId: string; artifacts: Artifact[] }

@@ -9,6 +9,13 @@ export function formatRoomMarkdownExport(
   lines.push(`# ${room.title}`);
   lines.push("");
   lines.push(`- **议题**：${room.topic}`);
+  const modeLabelMap: Record<string, string> = {
+    free: "自由交锋（智能调度）",
+    council: "议会合议（独立盲答 + 主笔收敛）",
+    debate: "红蓝辩论（正反交锋）",
+    round_robin: "全员轮询（依次表态）",
+  };
+  lines.push(`- **讨论模式**：${modeLabelMap[room.discussionMode] ?? room.discussionMode}`);
   lines.push(
     `- **在场阵容**：${room.cast.map((member) => `${member.avatar} ${member.name}（${member.title}）`).join("、") || "无"}`,
   );
@@ -39,7 +46,7 @@ export function formatRoomMarkdownExport(
     const roleTag =
       message.senderType === "host"
         ? "👤 群主"
-        : `${message.senderAvatar} ${message.senderName}${message.modelLabel ? ` [${message.modelLabel}]` : ""}`;
+        : `${message.senderAvatar} ${message.senderName}${message.modelLabel ? ` [${message.modelLabel}]` : ""}${message.meta?.phaseTag ? ` · ${message.meta.phaseTag}` : ""}`;
     lines.push(`### #${message.seq} ${roleTag}`);
     lines.push("");
     lines.push(message.content);

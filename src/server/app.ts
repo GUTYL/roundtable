@@ -1,8 +1,9 @@
-import { join } from "node:path";
-import type { Agent } from "../shared/types";
+import { join, resolve } from "node:path";
+import type { Agent, DiscussionMode } from "../shared/types";
 import type { AppDatabase } from "./db";
 import { recommendCastForTopic } from "./domain/casting";
 import { formatRoomMarkdownExport, formatRosterJsonExport } from "./domain/exportService";
+import { generateQuickCompletion } from "./domain/llmAdapter";
 import type { RelayEngine } from "./domain/relayEngine";
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -145,6 +146,125 @@ export function createAppHandler(params: {
         return jsonResponse({ providers: db.listProviders(true) });
       }
 
+      if (method === "POST" && pathname === "/api/providers/fetch-models") {
+        const body = await parseJsonBody(request);
+        const providerId = typeof body.id === "string" ? body.id : "";
+        const existing = providerId ? db.getProvider(providerId) : null;
+        const protocol =
+          body.protocol === "anthropic" || body.protocol === "gemini" ? body.protocol : "openai";
+        const baseUrl = String(body.baseUrl ?? existing?.baseUrl ?? "").replace(/\/+$/, "");
+        const rawKey =
+          typeof body.apiKey === "string" && body.apiKey !== "••••••••" && body.apiKey.trim()
+            ? body.apiKey.trim()
+            : (existing?.apiKey ?? "");
+
+        if (!baseUrl) {
+          return jsonResponse({ error: "请先填写 Base URL" }, 400);
+        }
+
+        let discoveredModels: string[] = [];
+        const fetchSignal = AbortSignal.timeout(10000);
+        if (protocol === "gemini") {
+          const resp = await fetch(`${baseUrl}/models?key=${encodeURIComponent(rawKey)}`, {
+            signal: fetchSignal,
+          });
+          if (!resp.ok) {
+            throw new Error(`拉取 Gemini 模型列表失败 (${resp.status})`);
+          }
+          const data = (await resp.json()) as { models?: Array<{ name?: string }> };
+          discoveredModels = (data.models ?? [])
+            .map((entry) => String(entry.name ?? "").replace(/^models\//, ""))
+            .filter(Boolean);
+        } else if (protocol === "anthropic") {
+          const endpoint = baseUrl.endsWith("/v1") ? `${baseUrl}/models` : `${baseUrl}/v1/models`;
+          const resp = await fetch(endpoint, {
+            headers: {
+              "x-api-key": rawKey,
+              "anthropic-version": "2023-06-01",
+            },
+            signal: fetchSignal,
+          });
+          if (!resp.ok) {
+            throw new Error(`拉取 Anthropic 模型列表失败 (${resp.status})`);
+          }
+          const data = (await resp.json()) as { data?: Array<{ id?: string }> };
+          discoveredModels = (data.data ?? [])
+            .map((entry) => String(entry.id ?? ""))
+            .filter(Boolean);
+        } else {
+          const headers: Record<string, string> = {};
+          if (rawKey) {
+            headers.Authorization = `Bearer ${rawKey}`;
+          }
+          const resp = await fetch(`${baseUrl}/models`, { headers, signal: fetchSignal });
+          if (!resp.ok) {
+            throw new Error(`拉取模型列表失败 (${resp.status})`);
+          }
+          const data = (await resp.json()) as { data?: Array<{ id?: string }> };
+          discoveredModels = (data.data ?? [])
+            .map((entry) => String(entry.id ?? ""))
+            .filter(Boolean);
+        }
+        return jsonResponse({ models: discoveredModels.slice(0, 60) });
+      }
+
+      if (method === "POST" && pathname === "/api/providers/test") {
+        const body = await parseJsonBody(request);
+        const providerId = typeof body.id === "string" ? body.id : "";
+        const existing = providerId ? db.getProvider(providerId) : null;
+        const protocol =
+          body.protocol === "anthropic" ||
+          body.protocol === "gemini" ||
+          body.protocol === "demo"
+            ? body.protocol
+            : "openai";
+        if (protocol === "demo") {
+          return jsonResponse({
+            ok: true,
+            model: "council-simulator-v1",
+            latencyMs: 1,
+            replyPreview: "OK (内置离线演练引擎就绪)",
+          });
+        }
+        const baseUrl = String(body.baseUrl ?? existing?.baseUrl ?? "").replace(/\/+$/, "");
+        const rawKey =
+          typeof body.apiKey === "string" && body.apiKey !== "••••••••" && body.apiKey.trim()
+            ? body.apiKey.trim()
+            : (existing?.apiKey ?? "");
+        const candidateModel =
+          (typeof body.model === "string" ? body.model.trim() : "") ||
+          existing?.models[0] ||
+          "";
+        if (!baseUrl || !candidateModel) {
+          return jsonResponse({ error: "请先填写 Base URL 与至少一个可用模型名称" }, 400);
+        }
+        const startedAt = Date.now();
+        const reply = await generateQuickCompletion({
+          provider: {
+            id: providerId || "probe",
+            name: existing?.name ?? "Probe",
+            protocol,
+            baseUrl,
+            apiKey: rawKey,
+            fromEnv: false,
+            models: [candidateModel],
+            enabled: true,
+          },
+          model: candidateModel,
+          systemInstruction: "You are a connectivity check. Reply concisely with OK.",
+          userPrompt: "ping",
+          temperature: 0,
+          signal: AbortSignal.timeout(12000),
+        });
+        const latencyMs = Math.max(1, Date.now() - startedAt);
+        return jsonResponse({
+          ok: true,
+          model: candidateModel,
+          latencyMs,
+          replyPreview: reply.trim().slice(0, 60) || "OK",
+        });
+      }
+
       const providerDeleteMatch = pathname.match(/^\/api\/providers\/([^/]+)$/);
       if (method === "DELETE" && providerDeleteMatch) {
         db.deleteProvider(decodeURIComponent(providerDeleteMatch[1]!));
@@ -221,6 +341,12 @@ export function createAppHandler(params: {
           allowWebSearch:
             typeof body.allowWebSearch === "boolean" ? body.allowWebSearch : undefined,
         });
+        for (const affectedRoomId of db.listRoomIdsContainingAgent(agentId)) {
+          const summary = db.getRoomSummary(affectedRoomId);
+          if (summary) {
+            relay.emit({ type: "room_updated", room: summary });
+          }
+        }
         return jsonResponse({ agent: updated, roster: db.listRosterAgents() });
       }
 
@@ -290,6 +416,12 @@ export function createAppHandler(params: {
         const room = db.createRoom({
           title,
           topic,
+          discussionMode:
+            body.discussionMode === "council" ||
+            body.discussionMode === "debate" ||
+            body.discussionMode === "round_robin"
+              ? (body.discussionMode as DiscussionMode)
+              : "free",
           maxRelayTurns:
             typeof body.maxRelayTurns === "number" ? body.maxRelayTurns : undefined,
           rosterAgentIds,
@@ -322,9 +454,17 @@ export function createAppHandler(params: {
         }
         if (method === "PATCH") {
           const body = await parseJsonBody(request);
+          const nextMode: DiscussionMode | undefined =
+            body.discussionMode === "free" ||
+            body.discussionMode === "council" ||
+            body.discussionMode === "debate" ||
+            body.discussionMode === "round_robin"
+              ? body.discussionMode
+              : undefined;
           const updated = db.updateRoomState(roomId, {
             title: typeof body.title === "string" ? body.title : undefined,
             topic: typeof body.topic === "string" ? body.topic : undefined,
+            discussionMode: nextMode,
             maxRelayTurns:
               typeof body.maxRelayTurns === "number"
                 ? Math.max(1, Math.min(30, body.maxRelayTurns))
@@ -471,6 +611,28 @@ export function createAppHandler(params: {
         const roomId = decodeURIComponent(compactMatch[1]!);
         const stageSummary = await relay.compactRoomHistoryIfNeeded(roomId, true);
         return jsonResponse({ stageSummary });
+      }
+
+      const forkMatch = pathname.match(/^\/api\/rooms\/([^/]+)\/fork$/);
+      if (method === "POST" && forkMatch) {
+        const sourceRoomId = decodeURIComponent(forkMatch[1]!);
+        const body = await parseJsonBody(request);
+        const forkedRoom = db.forkRoomFromMessage({
+          sourceRoomId,
+          upToMessageId:
+            typeof body.upToMessageId === "string" && body.upToMessageId.trim()
+              ? body.upToMessageId.trim()
+              : undefined,
+          title: typeof body.title === "string" ? body.title : undefined,
+        });
+        relay.emit({ type: "room_updated", room: forkedRoom });
+
+        const initialMessage =
+          typeof body.initialMessage === "string" ? body.initialMessage.trim() : "";
+        if (initialMessage) {
+          await relay.postHostMessage(forkedRoom.id, initialMessage);
+        }
+        return jsonResponse({ room: db.getRoomSummary(forkedRoom.id) }, 201);
       }
 
       const artifactsCollectionMatch = pathname.match(/^\/api\/rooms\/([^/]+)\/artifacts$/);
@@ -648,17 +810,23 @@ export function createAppHandler(params: {
         return new Response(markdown, {
           headers: {
             "Content-Type": "text/markdown; charset=utf-8",
-            "Content-Disposition": `attachment; filename="${safeName}.md"`,
+            "Content-Disposition": `attachment; filename="roundtable-room.md"; filename*=UTF-8''${safeName}.md`,
           },
         });
       }
 
-      if (method === "GET") {
+      if (method === "GET" || method === "HEAD") {
+        const normalizedPublicRoot = resolve(publicDir);
         const relativePath = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
-        const candidatePath = join(publicDir, relativePath);
-        const file = Bun.file(candidatePath);
-        if (await file.exists()) {
-          return new Response(file);
+        const candidatePath = resolve(normalizedPublicRoot, relativePath);
+        if (
+          candidatePath === normalizedPublicRoot ||
+          candidatePath.startsWith(`${normalizedPublicRoot}/`)
+        ) {
+          const file = Bun.file(candidatePath);
+          if (await file.exists()) {
+            return new Response(file);
+          }
         }
         const fallbackHtml = Bun.file(join(publicDir, "index.html"));
         if (await fallbackHtml.exists()) {

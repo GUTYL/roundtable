@@ -6,8 +6,10 @@ import type {
   Artifact,
   ArtifactChangeRef,
   ArtifactSnapshot,
+  DiscussionMode,
   GlobalSettings,
   Message,
+  MessageMeta,
   MessageStatus,
   ProviderConfig,
   RelayErrorState,
@@ -81,11 +83,13 @@ export class AppDatabase {
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
         topic TEXT NOT NULL,
+        discussion_mode TEXT NOT NULL DEFAULT 'free',
         max_relay_turns INTEGER NOT NULL DEFAULT 6,
         relay_status TEXT NOT NULL DEFAULT 'idle',
         active_speaker_id TEXT,
         queued_speaker_ids_json TEXT NOT NULL DEFAULT '[]',
         relay_turn_count INTEGER NOT NULL DEFAULT 0,
+        moderator_note TEXT,
         pending_host_interrupt INTEGER NOT NULL DEFAULT 0,
         last_error_json TEXT,
         created_at TEXT NOT NULL,
@@ -116,6 +120,7 @@ export class AppDatabase {
         mention_all INTEGER NOT NULL DEFAULT 0,
         citations_json TEXT NOT NULL DEFAULT '[]',
         artifact_changes_json TEXT NOT NULL DEFAULT '[]',
+        meta_json TEXT NOT NULL DEFAULT '{}',
         status TEXT NOT NULL DEFAULT 'complete',
         created_at TEXT NOT NULL,
         UNIQUE (room_id, seq)
@@ -156,6 +161,30 @@ export class AppDatabase {
         created_at TEXT NOT NULL
       );
     `);
+    this.migrateSchemaColumns();
+  }
+
+  private migrateSchemaColumns(): void {
+    const roomCols = new Set(
+      (this.sqlite.query("PRAGMA table_info(rooms)").all() as Array<{ name: string }>).map(
+        (col) => col.name,
+      ),
+    );
+    if (!roomCols.has("discussion_mode")) {
+      this.sqlite.exec("ALTER TABLE rooms ADD COLUMN discussion_mode TEXT NOT NULL DEFAULT 'free';");
+    }
+    if (!roomCols.has("moderator_note")) {
+      this.sqlite.exec("ALTER TABLE rooms ADD COLUMN moderator_note TEXT;");
+    }
+
+    const msgCols = new Set(
+      (this.sqlite.query("PRAGMA table_info(messages)").all() as Array<{ name: string }>).map(
+        (col) => col.name,
+      ),
+    );
+    if (!msgCols.has("meta_json")) {
+      this.sqlite.exec("ALTER TABLE messages ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}';");
+    }
   }
 
   private seedDefaultsIfEmpty(): void {
@@ -186,6 +215,7 @@ export class AppDatabase {
       this.saveSettings(initialSettings);
     } else {
       this.syncEnvKeysIntoProviders();
+      this.migrateLegacyProviderModelsAndSettings();
     }
 
     const agentCountRow = this.sqlite
@@ -238,6 +268,11 @@ export class AppDatabase {
       { id: "anthropic", key: process.env.ANTHROPIC_API_KEY },
       { id: "gemini", key: process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY },
       { id: "deepseek", key: process.env.DEEPSEEK_API_KEY },
+      { id: "qwen", key: process.env.DASHSCOPE_API_KEY },
+      { id: "kimi", key: process.env.MOONSHOT_API_KEY },
+      { id: "zhipu", key: process.env.ZHIPU_API_KEY },
+      { id: "siliconflow", key: process.env.SILICONFLOW_API_KEY },
+      { id: "xai", key: process.env.XAI_API_KEY },
       { id: "openrouter", key: process.env.OPENROUTER_API_KEY },
     ];
     for (const entry of envMap) {
@@ -248,6 +283,99 @@ export class AppDatabase {
           )
           .run(entry.key.trim(), entry.id);
       }
+    }
+  }
+
+  private migrateLegacyProviderModelsAndSettings(): void {
+    const freshDefaults = buildInitialProviders(process.env);
+    const outdatedFirstMarkers = new Set([
+      "deepseek-chat",
+      "gpt-4o",
+      "claude-3-7-sonnet-latest",
+      "gemini-2.5-pro",
+      "anthropic/claude-3.7-sonnet",
+      "qwen2.5:14b",
+    ]);
+
+    const maxOrderRow = this.sqlite
+      .query("SELECT COALESCE(MAX(sort_order), 0) as maxOrder FROM providers")
+      .get() as { maxOrder: number };
+    let nextOrder = maxOrderRow.maxOrder + 20;
+
+    freshDefaults.forEach((template, idx) => {
+      const existing = this.getProvider(template.id);
+      if (!existing) {
+        this.sqlite
+          .prepare(`
+            INSERT INTO providers (id, name, protocol, base_url, api_key, from_env, models_json, enabled, sort_order)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `)
+          .run(
+            template.id,
+            template.name,
+            template.protocol,
+            template.baseUrl,
+            template.apiKey,
+            template.fromEnv ? 1 : 0,
+            JSON.stringify(template.models),
+            template.enabled ? 1 : 0,
+            idx,
+          );
+        nextOrder += 1;
+      } else {
+        this.sqlite.prepare("UPDATE providers SET sort_order = ? WHERE id = ?").run(idx, template.id);
+        if (
+          outdatedFirstMarkers.has(existing.models[0] ?? "") ||
+          (template.id === "openrouter" && existing.models.length < 6)
+        ) {
+          this.sqlite
+            .prepare("UPDATE providers SET models_json = ? WHERE id = ?")
+            .run(JSON.stringify(template.models), template.id);
+        }
+      }
+    });
+
+    const retiredModelMap: Record<string, string> = {
+      "deepseek-chat": "deepseek-flash",
+      "deepseek-reasoner": "deepseek-v4-pro",
+      "gpt-4o": "gpt-6.2-sol",
+      "gpt-4o-mini": "gpt-6-luna",
+      "o3-mini": "gpt-6.2-astra",
+      "claude-3-7-sonnet-latest": "claude-sonnet-5-5",
+      "claude-3-5-haiku-latest": "claude-haiku-5-5",
+      "gemini-2.5-pro": "gemini-4-neon",
+      "gemini-2.5-flash": "gemini-4-hydrogen",
+      "qwen2.5:14b": "qwen3.8:27b",
+      "llama3.2:latest": "llama3.3:70b",
+    };
+
+    for (const [oldModel, newModel] of Object.entries(retiredModelMap)) {
+      this.sqlite.prepare("UPDATE agents SET model = ? WHERE model = ?").run(newModel, oldModel);
+    }
+
+    const settings = this.getSettings(false);
+    const defaultProv = this.getProvider(settings.defaultProviderId);
+    const modProv = this.getProvider(settings.moderatorProviderId);
+    const settingsPatch: Partial<GlobalSettings> = {};
+
+    if (defaultProv && defaultProv.protocol !== "demo") {
+      if (settings.defaultModel === "council-simulator-v1" || !settings.defaultModel.trim()) {
+        settingsPatch.defaultModel = defaultProv.models[0] ?? "deepseek-flash";
+      } else if (retiredModelMap[settings.defaultModel]) {
+        settingsPatch.defaultModel = retiredModelMap[settings.defaultModel];
+      }
+    }
+
+    if (modProv && modProv.protocol !== "demo") {
+      if (settings.moderatorModel === "council-simulator-v1" || !settings.moderatorModel.trim()) {
+        settingsPatch.moderatorModel = modProv.models[0] ?? "deepseek-flash";
+      } else if (retiredModelMap[settings.moderatorModel]) {
+        settingsPatch.moderatorModel = retiredModelMap[settings.moderatorModel];
+      }
+    }
+
+    if (Object.keys(settingsPatch).length > 0) {
+      this.saveSettings(settingsPatch);
     }
   }
 
@@ -365,8 +493,19 @@ export class AppDatabase {
     const row = this.sqlite
       .query("SELECT value FROM settings WHERE key = 'global'")
       .get() as { value: string } | null;
+    const defaults: GlobalSettings = {
+      defaultProviderId: "demo",
+      defaultModel: "council-simulator-v1",
+      moderatorProviderId: "demo",
+      moderatorModel: "council-simulator-v1",
+      defaultMaxRelayTurns: 6,
+      contextSummaryThreshold: 20,
+      recentVerbatimCount: 10,
+      searchBackend: "auto",
+      searchApiKey: "",
+    };
     const parsed = row
-      ? (JSON.parse(row.value) as GlobalSettings)
+      ? ({ ...defaults, ...(JSON.parse(row.value) as Partial<GlobalSettings>) } as GlobalSettings)
       : buildInitialSettings(this.listProviders(false));
     const hasSearchApiKey = Boolean(parsed.searchApiKey && parsed.searchApiKey.trim().length > 0);
     if (maskSecrets) {
@@ -586,15 +725,22 @@ export class AppDatabase {
   }
 
   private mapRoomRow(row: Record<string, unknown>): Room {
+    const rawMode = String(row.discussion_mode ?? "free");
+    const discussionMode: DiscussionMode =
+      rawMode === "council" || rawMode === "debate" || rawMode === "round_robin"
+        ? rawMode
+        : "free";
     return {
       id: String(row.id),
       title: String(row.title),
       topic: String(row.topic),
+      discussionMode,
       maxRelayTurns: Number(row.max_relay_turns),
       relayStatus: String(row.relay_status) as RelayStatus,
       activeSpeakerId: row.active_speaker_id ? String(row.active_speaker_id) : null,
       queuedSpeakerIds: JSON.parse(String(row.queued_speaker_ids_json)) as string[],
       relayTurnCount: Number(row.relay_turn_count),
+      moderatorNote: row.moderator_note ? String(row.moderator_note) : null,
       pendingHostInterrupt: Boolean(row.pending_host_interrupt),
       lastError: row.last_error_json
         ? (JSON.parse(String(row.last_error_json)) as RelayErrorState)
@@ -622,6 +768,13 @@ export class AppDatabase {
       `)
       .all(roomId) as Array<Record<string, unknown>>;
     return rows.map((row) => this.mapAgentRow(row));
+  }
+
+  public listRoomIdsContainingAgent(agentId: string): string[] {
+    const rows = this.sqlite
+      .query("SELECT room_id FROM room_cast WHERE agent_id = ?")
+      .all(agentId) as Array<{ room_id: string }>;
+    return rows.map((row) => String(row.room_id));
   }
 
   public getRoomSummary(roomId: string): RoomSummary | null {
@@ -662,6 +815,7 @@ export class AppDatabase {
   public createRoom(input: {
     title: string;
     topic: string;
+    discussionMode?: DiscussionMode;
     maxRelayTurns?: number;
     rosterAgentIds?: string[];
     ephemeralAgents?: Array<Omit<Agent, "id" | "createdAt" | "scope" | "originRoomId">>;
@@ -669,18 +823,27 @@ export class AppDatabase {
     const roomId = createId("room");
     const timestamp = nowIso();
     const settings = this.getSettings(false);
+    const discussionMode: DiscussionMode = input.discussionMode ?? "free";
     const maxRelayTurns = input.maxRelayTurns ?? settings.defaultMaxRelayTurns;
 
     const transaction = this.sqlite.transaction(() => {
       this.sqlite
         .prepare(`
           INSERT INTO rooms (
-            id, title, topic, max_relay_turns, relay_status, active_speaker_id,
-            queued_speaker_ids_json, relay_turn_count, pending_host_interrupt, last_error_json,
+            id, title, topic, discussion_mode, max_relay_turns, relay_status, active_speaker_id,
+            queued_speaker_ids_json, relay_turn_count, moderator_note, pending_host_interrupt, last_error_json,
             created_at, updated_at
-          ) VALUES (?, ?, ?, ?, 'idle', NULL, '[]', 0, 0, NULL, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, 'idle', NULL, '[]', 0, NULL, 0, NULL, ?, ?)
         `)
-        .run(roomId, input.title.trim(), input.topic.trim(), maxRelayTurns, timestamp, timestamp);
+        .run(
+          roomId,
+          input.title.trim(),
+          input.topic.trim(),
+          discussionMode,
+          maxRelayTurns,
+          timestamp,
+          timestamp,
+        );
 
       let position = 0;
       const insertCast = this.sqlite.prepare(
@@ -714,11 +877,13 @@ export class AppDatabase {
         Room,
         | "title"
         | "topic"
+        | "discussionMode"
         | "maxRelayTurns"
         | "relayStatus"
         | "activeSpeakerId"
         | "queuedSpeakerIds"
         | "relayTurnCount"
+        | "moderatorNote"
         | "pendingHostInterrupt"
         | "lastError"
       >
@@ -731,12 +896,15 @@ export class AppDatabase {
     const merged = {
       title: patch.title !== undefined ? patch.title.trim() : existing.title,
       topic: patch.topic !== undefined ? patch.topic.trim() : existing.topic,
+      discussionMode: patch.discussionMode ?? existing.discussionMode,
       maxRelayTurns: patch.maxRelayTurns ?? existing.maxRelayTurns,
       relayStatus: patch.relayStatus ?? existing.relayStatus,
       activeSpeakerId:
         patch.activeSpeakerId !== undefined ? patch.activeSpeakerId : existing.activeSpeakerId,
       queuedSpeakerIds: patch.queuedSpeakerIds ?? existing.queuedSpeakerIds,
       relayTurnCount: patch.relayTurnCount ?? existing.relayTurnCount,
+      moderatorNote:
+        patch.moderatorNote !== undefined ? patch.moderatorNote : existing.moderatorNote,
       pendingHostInterrupt:
         patch.pendingHostInterrupt !== undefined
           ? patch.pendingHostInterrupt
@@ -747,19 +915,21 @@ export class AppDatabase {
     this.sqlite
       .prepare(`
         UPDATE rooms
-        SET title = ?, topic = ?, max_relay_turns = ?, relay_status = ?, active_speaker_id = ?,
-            queued_speaker_ids_json = ?, relay_turn_count = ?, pending_host_interrupt = ?,
+        SET title = ?, topic = ?, discussion_mode = ?, max_relay_turns = ?, relay_status = ?, active_speaker_id = ?,
+            queued_speaker_ids_json = ?, relay_turn_count = ?, moderator_note = ?, pending_host_interrupt = ?,
             last_error_json = ?, updated_at = ?
         WHERE id = ?
       `)
       .run(
         merged.title,
         merged.topic,
+        merged.discussionMode,
         merged.maxRelayTurns,
         merged.relayStatus,
         merged.activeSpeakerId,
         JSON.stringify(merged.queuedSpeakerIds),
         merged.relayTurnCount,
+        merged.moderatorNote,
         merged.pendingHostInterrupt ? 1 : 0,
         merged.lastError ? JSON.stringify(merged.lastError) : null,
         merged.updatedAt,
@@ -806,6 +976,14 @@ export class AppDatabase {
   }
 
   private mapMessageRow(row: Record<string, unknown>): Message {
+    let parsedMeta: MessageMeta = {};
+    if (row.meta_json) {
+      try {
+        parsedMeta = JSON.parse(String(row.meta_json)) as MessageMeta;
+      } catch {
+        parsedMeta = {};
+      }
+    }
     return {
       id: String(row.id),
       roomId: String(row.room_id),
@@ -822,6 +1000,7 @@ export class AppDatabase {
       mentionAll: Boolean(row.mention_all),
       citations: JSON.parse(String(row.citations_json)) as WebCitation[],
       artifactChanges: JSON.parse(String(row.artifact_changes_json)) as ArtifactChangeRef[],
+      meta: parsedMeta,
       status: String(row.status) as MessageStatus,
       createdAt: String(row.created_at),
     };
@@ -855,6 +1034,7 @@ export class AppDatabase {
     mentionAll?: boolean;
     citations?: WebCitation[];
     artifactChanges?: ArtifactChangeRef[];
+    meta?: MessageMeta;
     status?: MessageStatus;
   }): Message {
     const messageId = createId("msg");
@@ -869,8 +1049,8 @@ export class AppDatabase {
         INSERT INTO messages (
           id, room_id, seq, sender_type, sender_id, sender_name, sender_avatar, sender_color,
           model_label, content, reasoning, mentions_json, mention_all, citations_json,
-          artifact_changes_json, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          artifact_changes_json, meta_json, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         messageId,
@@ -888,6 +1068,7 @@ export class AppDatabase {
         input.mentionAll ? 1 : 0,
         JSON.stringify(input.citations ?? []),
         JSON.stringify(input.artifactChanges ?? []),
+        JSON.stringify(input.meta ?? {}),
         input.status ?? "complete",
         timestamp,
       );
@@ -903,7 +1084,14 @@ export class AppDatabase {
     patch: Partial<
       Pick<
         Message,
-        "content" | "reasoning" | "mentions" | "mentionAll" | "citations" | "artifactChanges" | "status"
+        | "content"
+        | "reasoning"
+        | "mentions"
+        | "mentionAll"
+        | "citations"
+        | "artifactChanges"
+        | "meta"
+        | "status"
       >
     >,
   ): Message {
@@ -919,13 +1107,14 @@ export class AppDatabase {
       citations: patch.citations !== undefined ? patch.citations : existing.citations,
       artifactChanges:
         patch.artifactChanges !== undefined ? patch.artifactChanges : existing.artifactChanges,
+      meta: patch.meta !== undefined ? { ...(existing.meta ?? {}), ...patch.meta } : existing.meta,
       status: patch.status !== undefined ? patch.status : existing.status,
     };
     this.sqlite
       .prepare(`
         UPDATE messages
         SET content = ?, reasoning = ?, mentions_json = ?, mention_all = ?,
-            citations_json = ?, artifact_changes_json = ?, status = ?
+            citations_json = ?, artifact_changes_json = ?, meta_json = ?, status = ?
         WHERE id = ?
       `)
       .run(
@@ -935,6 +1124,7 @@ export class AppDatabase {
         merged.mentionAll ? 1 : 0,
         JSON.stringify(merged.citations),
         JSON.stringify(merged.artifactChanges),
+        JSON.stringify(merged.meta ?? {}),
         merged.status,
         messageId,
       );
@@ -1262,5 +1452,236 @@ export class AppDatabase {
       summaryText: summaryText.trim(),
       createdAt,
     };
+  }
+
+  public forkRoomFromMessage(input: {
+    sourceRoomId: string;
+    upToMessageId?: string;
+    title?: string;
+  }): RoomSummary {
+    const sourceRoom = this.getRoom(input.sourceRoomId);
+    if (!sourceRoom) {
+      throw new Error(`未找到源群聊: ${input.sourceRoomId}`);
+    }
+    const allSourceMessages = this.listMessages(input.sourceRoomId).filter(
+      (msg) => msg.status === "complete" || msg.status === "interrupted",
+    );
+    let cutoffSeq =
+      allSourceMessages.length > 0 ? allSourceMessages[allSourceMessages.length - 1]!.seq : 0;
+
+    if (input.upToMessageId) {
+      const targetMsg = this.getMessage(input.upToMessageId);
+      if (!targetMsg || targetMsg.roomId !== input.sourceRoomId) {
+        throw new Error("未找到指定的分支起点消息");
+      }
+      cutoffSeq = targetMsg.seq;
+    }
+
+    const keptMessages = allSourceMessages.filter((msg) => msg.seq <= cutoffSeq);
+    const sourceCast = this.getRoomCast(input.sourceRoomId);
+    const newRoomId = createId("room");
+    const timestamp = nowIso();
+    const forkTitle =
+      input.title?.trim() ||
+      `${sourceRoom.title} · 分支${cutoffSeq > 0 ? ` #${cutoffSeq}` : ""}`;
+
+    const transaction = this.sqlite.transaction(() => {
+      this.sqlite
+        .prepare(`
+          INSERT INTO rooms (
+            id, title, topic, discussion_mode, max_relay_turns, relay_status, active_speaker_id,
+            queued_speaker_ids_json, relay_turn_count, moderator_note, pending_host_interrupt, last_error_json,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, 'idle', NULL, '[]', 0, ?, 0, NULL, ?, ?)
+        `)
+        .run(
+          newRoomId,
+          forkTitle,
+          sourceRoom.topic,
+          sourceRoom.discussionMode,
+          sourceRoom.maxRelayTurns,
+          cutoffSeq > 0 ? `自「${sourceRoom.title}」#${cutoffSeq} 节点派生分支` : null,
+          timestamp,
+          timestamp,
+        );
+
+      const agentIdMap = new Map<string, string>();
+      const insertCast = this.sqlite.prepare(
+        "INSERT OR IGNORE INTO room_cast (room_id, agent_id, position, joined_at) VALUES (?, ?, ?, ?)",
+      );
+      sourceCast.forEach((member, position) => {
+        let targetAgentId = member.id;
+        if (member.scope === "ephemeral") {
+          const clonedEphemeral = this.createAgent({
+            name: member.name,
+            avatar: member.avatar,
+            color: member.color,
+            title: member.title,
+            systemPrompt: member.systemPrompt,
+            strengths: member.strengths,
+            providerId: member.providerId,
+            model: member.model,
+            temperature: member.temperature,
+            allowWebSearch: member.allowWebSearch,
+            scope: "ephemeral",
+            originRoomId: newRoomId,
+          });
+          targetAgentId = clonedEphemeral.id;
+        }
+        agentIdMap.set(member.id, targetAgentId);
+        insertCast.run(newRoomId, targetAgentId, position, timestamp);
+      });
+
+      const keptOldMsgIds = new Set(keptMessages.map((msg) => msg.id));
+      const excludedOldMsgIds = new Set(
+        allSourceMessages.filter((msg) => msg.seq > cutoffSeq).map((msg) => msg.id),
+      );
+
+      const messageIdMap = new Map<string, string>();
+      for (const oldMsg of keptMessages) {
+        messageIdMap.set(oldMsg.id, createId("msg"));
+      }
+
+      const sourceArtifacts = this.listArtifacts(input.sourceRoomId);
+      const artifactIdMap = new Map<string, string>();
+      const snapshotIdMap = new Map<string, string>();
+
+      for (const oldArt of sourceArtifacts) {
+        const allSnapsAsc = this.listArtifactSnapshots(oldArt.id).reverse();
+        const validSnaps = allSnapsAsc.filter((snap) => {
+          if (snap.messageId) {
+            return keptOldMsgIds.has(snap.messageId) && !excludedOldMsgIds.has(snap.messageId);
+          }
+          if (keptMessages.length === 0) {
+            return cutoffSeq === 0 && allSourceMessages.length === 0;
+          }
+          const lastKeptTime = keptMessages[keptMessages.length - 1]!.createdAt;
+          return snap.createdAt <= lastKeptTime;
+        });
+
+        if (validSnaps.length === 0) {
+          continue;
+        }
+
+        const newArtifactId = createId("art");
+        artifactIdMap.set(oldArt.id, newArtifactId);
+        const latestSnap = validSnaps[validSnaps.length - 1]!;
+
+        this.sqlite
+          .prepare(`
+            INSERT INTO artifacts (
+              id, room_id, title, content, current_version, updated_by_name, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `)
+          .run(
+            newArtifactId,
+            newRoomId,
+            latestSnap.title,
+            latestSnap.content,
+            latestSnap.version,
+            latestSnap.authorName,
+            oldArt.createdAt,
+            timestamp,
+          );
+
+        const insertSnap = this.sqlite.prepare(`
+          INSERT INTO artifact_snapshots (
+            id, artifact_id, room_id, version, title, content, author_type, author_id,
+            author_name, message_id, action, summary, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        for (const snap of validSnaps) {
+          const newSnapId = createId("snap");
+          snapshotIdMap.set(snap.id, newSnapId);
+          const mappedAuthorId =
+            snap.authorType === "agent"
+              ? (agentIdMap.get(snap.authorId) ?? snap.authorId)
+              : snap.authorId;
+          const mappedMsgId = snap.messageId ? (messageIdMap.get(snap.messageId) ?? null) : null;
+          insertSnap.run(
+            newSnapId,
+            newArtifactId,
+            newRoomId,
+            snap.version,
+            snap.title,
+            snap.content,
+            snap.authorType,
+            mappedAuthorId,
+            snap.authorName,
+            mappedMsgId,
+            snap.action,
+            snap.summary,
+            snap.createdAt,
+          );
+        }
+      }
+
+      const insertMsg = this.sqlite.prepare(`
+        INSERT INTO messages (
+          id, room_id, seq, sender_type, sender_id, sender_name, sender_avatar, sender_color,
+          model_label, content, reasoning, mentions_json, mention_all, citations_json,
+          artifact_changes_json, meta_json, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+
+      keptMessages.forEach((oldMsg, idx) => {
+        const newMsgId = messageIdMap.get(oldMsg.id)!;
+        const mappedSenderId =
+          oldMsg.senderType === "agent"
+            ? (agentIdMap.get(oldMsg.senderId) ?? oldMsg.senderId)
+            : oldMsg.senderId;
+        const mappedMentions = oldMsg.mentions.map((id) => agentIdMap.get(id) ?? id);
+        const mappedChanges = oldMsg.artifactChanges
+          .filter((ch) => artifactIdMap.has(ch.artifactId))
+          .map((ch) => ({
+            ...ch,
+            artifactId: artifactIdMap.get(ch.artifactId)!,
+            snapshotId: snapshotIdMap.get(ch.snapshotId) ?? ch.snapshotId,
+          }));
+
+        insertMsg.run(
+          newMsgId,
+          newRoomId,
+          idx + 1,
+          oldMsg.senderType,
+          mappedSenderId,
+          oldMsg.senderName,
+          oldMsg.senderAvatar,
+          oldMsg.senderColor,
+          oldMsg.modelLabel,
+          oldMsg.content,
+          oldMsg.reasoning,
+          JSON.stringify(mappedMentions),
+          oldMsg.mentionAll ? 1 : 0,
+          JSON.stringify(oldMsg.citations),
+          JSON.stringify(mappedChanges),
+          JSON.stringify(oldMsg.meta ?? {}),
+          oldMsg.status,
+          oldMsg.createdAt,
+        );
+      });
+
+      const summaries = this.sqlite
+        .query(
+          "SELECT * FROM stage_summaries WHERE room_id = ? AND up_to_seq <= ? ORDER BY up_to_seq ASC",
+        )
+        .all(input.sourceRoomId, cutoffSeq) as Array<Record<string, unknown>>;
+      const insertSummary = this.sqlite.prepare(
+        "INSERT INTO stage_summaries (id, room_id, up_to_seq, summary_text, created_at) VALUES (?, ?, ?, ?, ?)",
+      );
+      for (const sumRow of summaries) {
+        insertSummary.run(
+          createId("sum"),
+          newRoomId,
+          Number(sumRow.up_to_seq),
+          String(sumRow.summary_text),
+          String(sumRow.created_at),
+        );
+      }
+    });
+
+    transaction();
+    return this.getRoomSummary(newRoomId)!;
   }
 }

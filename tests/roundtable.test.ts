@@ -1,10 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { resolve } from "node:path";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { renderMarkdownHtml } from "../src/client/markdown";
 import { createAppHandler } from "../src/server/app";
 import { AppDatabase } from "../src/server/db";
 import { parseMentionsFromText } from "../src/server/domain/mentions";
 import { buildFirstPersonContext, ImpersonationStreamGuard } from "../src/server/domain/projection";
 import { RelayEngine } from "../src/server/domain/relayEngine";
+import { executeReadWebpage, isSafePublicHttpUrl } from "../src/server/domain/webTools";
 import type { Agent } from "../src/shared/types";
 
 function makeSampleCast(): Agent[] {
@@ -323,5 +328,681 @@ describe("End-to-end RelayEngine, Smart Casting, Artifact Snapshots, Rollback & 
     const finalMessages = db.listMessages(room.id);
     expect(finalMessages.some((msg) => msg.senderId === brokenAgent.id)).toBe(true);
     expect(finalMessages.some((msg) => msg.senderId === healthyAgent.id)).toBe(true);
+  });
+
+  test("executes council blind first-opinion isolation followed by scribe synthesis and records telemetry", async () => {
+    const db = new AppDatabase(":memory:");
+    db.saveSettings({
+      defaultProviderId: "demo",
+      defaultModel: "council-simulator-v1",
+      moderatorProviderId: "demo",
+      moderatorModel: "council-simulator-v1",
+    });
+
+    const roster = db.listRosterAgents();
+    const picked = roster.filter((ag) => ["林岚", "周澈", "陆锋", "沈知"].includes(ag.name));
+    const room = db.createRoom({
+      title: "议会盲答测试",
+      topic: "评估本地优先多智能体架构的核心权衡",
+      discussionMode: "council",
+      maxRelayTurns: 2,
+      rosterAgentIds: picked.map((ag) => ag.id),
+    });
+
+    const relay = new RelayEngine(db);
+    await relay.postHostMessage(room.id, "请各自独立判断这套系统的最大风险与核心防线，最后合议沉淀。");
+    await waitForRoomIdle(db, room.id);
+
+    const finalRoom = db.getRoom(room.id)!;
+    expect(finalRoom.relayStatus).toBe("idle");
+    expect(finalRoom.moderatorNote).toContain("议会");
+
+    const allMessages = db.listMessages(room.id).filter((msg) => msg.senderType === "agent");
+    expect(allMessages.length).toBe(4);
+    expect(allMessages[0]!.meta?.phaseTag).toBe("独立盲答");
+    expect(allMessages[1]!.meta?.phaseTag).toBe("独立盲答");
+    expect(allMessages[2]!.meta?.phaseTag).toBe("独立盲答");
+    expect(allMessages[3]!.senderName).toBe("沈知");
+    expect(allMessages[3]!.meta?.phaseTag).toBe("合议裁定");
+    expect(allMessages[3]!.meta?.latencyMs).toBeGreaterThan(0);
+    expect(allMessages[3]!.meta?.tokenCount).toBeGreaterThan(0);
+
+    const partialHistory = db.listMessages(room.id).slice(0, 2);
+    const secondAgent = picked.find((ag) => ag.name === "周澈")!;
+    const blindProjected = buildFirstPersonContext({
+      room: finalRoom,
+      speakingAgent: secondAgent,
+      cast: picked,
+      messages: partialHistory,
+      artifacts: [],
+      stageSummary: null,
+      hasArtifactTools: false,
+      hasWebTools: false,
+    });
+    expect(blindProjected.isBlindCouncil).toBe(true);
+    expect(blindProjected.turns.length).toBe(1);
+    expect(blindProjected.turns[0]!.content).not.toContain("林岚");
+  });
+
+  test("migrates legacy SQLite schema, retired models, and missing built-in 2026 providers", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "roundtable-mig-"));
+    const dbFile = join(tempDir, "legacy.sqlite");
+    try {
+      const raw = new Database(dbFile, { create: true });
+      raw.exec(`
+        CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE providers (
+          id TEXT PRIMARY KEY, name TEXT NOT NULL, protocol TEXT NOT NULL,
+          base_url TEXT NOT NULL, api_key TEXT NOT NULL, from_env INTEGER NOT NULL DEFAULT 0,
+          models_json TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, sort_order INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE agents (
+          id TEXT PRIMARY KEY, name TEXT NOT NULL, avatar TEXT NOT NULL, color TEXT NOT NULL,
+          title TEXT NOT NULL, system_prompt TEXT NOT NULL, strengths_json TEXT NOT NULL,
+          provider_id TEXT, model TEXT, temperature REAL NOT NULL DEFAULT 0.7,
+          allow_web_search INTEGER NOT NULL DEFAULT 0, scope TEXT NOT NULL DEFAULT 'roster',
+          origin_room_id TEXT, created_at TEXT NOT NULL
+        );
+        CREATE TABLE rooms (
+          id TEXT PRIMARY KEY, title TEXT NOT NULL, topic TEXT NOT NULL,
+          max_relay_turns INTEGER NOT NULL DEFAULT 6, relay_status TEXT NOT NULL DEFAULT 'idle',
+          active_speaker_id TEXT, queued_speaker_ids_json TEXT NOT NULL DEFAULT '[]',
+          relay_turn_count INTEGER NOT NULL DEFAULT 0, pending_host_interrupt INTEGER NOT NULL DEFAULT 0,
+          last_error_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE room_cast (
+          room_id TEXT NOT NULL, agent_id TEXT NOT NULL, position INTEGER NOT NULL, joined_at TEXT NOT NULL,
+          PRIMARY KEY (room_id, agent_id)
+        );
+        CREATE TABLE messages (
+          id TEXT PRIMARY KEY, room_id TEXT NOT NULL, seq INTEGER NOT NULL,
+          sender_type TEXT NOT NULL, sender_id TEXT NOT NULL, sender_name TEXT NOT NULL,
+          sender_avatar TEXT NOT NULL, sender_color TEXT NOT NULL, model_label TEXT,
+          content TEXT NOT NULL, reasoning TEXT NOT NULL DEFAULT '', mentions_json TEXT NOT NULL DEFAULT '[]',
+          mention_all INTEGER NOT NULL DEFAULT 0, citations_json TEXT NOT NULL DEFAULT '[]',
+          artifact_changes_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'complete',
+          created_at TEXT NOT NULL
+        );
+      `);
+      raw
+        .prepare(
+          "INSERT INTO providers VALUES ('deepseek', 'DeepSeek', 'openai', 'https://api.deepseek.com/v1', 'sk-test', 0, ?, 1, 0)",
+        )
+        .run(JSON.stringify(["deepseek-chat", "deepseek-reasoner"]));
+      raw
+        .prepare("INSERT INTO settings VALUES ('global', ?)")
+        .run(
+          JSON.stringify({
+            defaultProviderId: "deepseek",
+            defaultModel: "deepseek-chat",
+            moderatorProviderId: "deepseek",
+            moderatorModel: "council-simulator-v1",
+            defaultMaxRelayTurns: 6,
+            contextSummaryThreshold: 20,
+            searchBackend: "auto",
+            searchApiKey: "",
+          }),
+        );
+      raw.close();
+
+      const migratedDb = new AppDatabase(dbFile);
+      const providers = migratedDb.listProviders(true);
+      expect(providers.length).toBe(12);
+      expect(providers.find((p) => p.id === "deepseek")?.models).toEqual([
+        "deepseek-flash",
+        "deepseek-v4-pro",
+      ]);
+      expect(providers.find((p) => p.id === "qwen")?.models[0]).toBe("qwen4-max");
+      expect(providers.find((p) => p.id === "siliconflow")?.models[0]).toBe(
+        "deepseek-ai/DeepSeek-V4-Pro",
+      );
+      expect(providers[providers.length - 1]?.id).toBe("demo");
+
+      const migratedSettings = migratedDb.getSettings(false);
+      expect(migratedSettings.defaultModel).toBe("deepseek-flash");
+      expect(migratedSettings.moderatorModel).toBe("deepseek-flash");
+      expect(migratedSettings.recentVerbatimCount).toBe(10);
+      migratedDb.sqlite.close();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("renders GFM markdown tables with alignments, escaped pipes, mentions, and streaming code blocks", () => {
+    const md = [
+      "| 方案 | 负责人 | 评分 |",
+      "| :--- | :---: | ---: |",
+      "| 方案 A\\|极简版 | @周澈 | **95** |",
+      "| ~~旧方案~~ | @陆锋 | 60 |",
+      "",
+      "```ts",
+      "const ok = 1 < 2;",
+    ].join("\n");
+
+    const html = renderMarkdownHtml(md, ["周澈", "陆锋"]);
+    expect(html).toContain('<table class="md-table">');
+    expect(html).toContain('<th style="text-align:left;">方案</th>');
+    expect(html).toContain('<th style="text-align:center;">负责人</th>');
+    expect(html).toContain('<th style="text-align:right;">评分</th>');
+    expect(html).toContain("方案 A|极简版");
+    expect(html).toContain('<span class="mention-chip">@周澈</span>');
+    expect(html).toContain("<del>旧方案</del>");
+    expect(html).toContain('data-copy-code="true"');
+    expect(html).toContain('<span class="code-lang">ts</span>');
+    expect(html).toContain("const ok = 1 &lt; 2;");
+  });
+
+  test("updates room metadata, exports RFC5987 UTF-8 filename, and probes provider connectivity", async () => {
+    const db = new AppDatabase(":memory:");
+    const relay = new RelayEngine(db);
+    const handler = createAppHandler({
+      db,
+      relay,
+      publicDir: resolve(import.meta.dir, "../public"),
+    });
+
+    const createdResp = await handler(
+      new Request("http://local/api/rooms", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "初始标题",
+          topic: "初始议题",
+          discussionMode: "free",
+          maxRelayTurns: 5,
+          rosterAgentIds: [],
+        }),
+      }),
+    );
+    const createdData = (await createdResp.json()) as { room: { id: string } };
+    const roomId = createdData.room.id;
+
+    const patchResp = await handler(
+      new Request(`http://local/api/rooms/${roomId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "架构选型圆桌",
+          topic: "更新后的深模块边界议题",
+          discussionMode: "debate",
+          maxRelayTurns: 99,
+        }),
+      }),
+    );
+    expect(patchResp.status).toBe(200);
+    const patchedData = (await patchResp.json()) as {
+      room: { title: string; topic: string; discussionMode: string; maxRelayTurns: number };
+    };
+    expect(patchedData.room.title).toBe("架构选型圆桌");
+    expect(patchedData.room.topic).toBe("更新后的深模块边界议题");
+    expect(patchedData.room.discussionMode).toBe("debate");
+    expect(patchedData.room.maxRelayTurns).toBe(30);
+
+    const exportResp = await handler(new Request(`http://local/api/rooms/${roomId}/export`));
+    expect(exportResp.status).toBe(200);
+    const disposition = exportResp.headers.get("Content-Disposition") ?? "";
+    expect(disposition).toContain("filename*=UTF-8''%E6%9E%B6%E6%9E%84%E9%80%89%E5%9E%8B%E5%9C%86%E6%A1%8C.md");
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () => {
+        const sseBody = [
+          'data: {"choices":[{"delta":{"content":"OK"}}]}',
+          "",
+          "data: [DONE]",
+          "",
+        ].join("\n");
+        return new Response(sseBody, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }) as unknown as typeof fetch;
+
+      const probeResp = await handler(
+        new Request("http://local/api/providers/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: "deepseek",
+            protocol: "openai",
+            baseUrl: "https://api.deepseek.com/v1",
+            apiKey: "sk-mock",
+            model: "deepseek-flash",
+          }),
+        }),
+      );
+      expect(probeResp.status).toBe(200);
+      const probeData = (await probeResp.json()) as {
+        ok: boolean;
+        model: string;
+        replyPreview: string;
+      };
+      expect(probeData.ok).toBe(true);
+      expect(probeData.model).toBe("deepseek-flash");
+      expect(probeData.replyPreview).toBe("OK");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("handles contiguous Chinese @mentions without spaces while avoiding @allocate / email false matches", () => {
+    const cast = makeSampleCast();
+    const contiguous = parseMentionsFromText("同意@陆锋的判断，另外请@系统架构师评估落地代价", cast);
+    expect(contiguous.mentionAll).toBe(false);
+    expect(contiguous.mentionIds).toEqual(["ag-red", "ag-arch-full"]);
+
+    const allNoSpace = parseMentionsFromText("@全体请各自用一句话表态", cast);
+    expect(allNoSpace.mentionAll).toBe(true);
+
+    const falseAll = parseMentionsFromText("请联系 dev@all.com 或使用 @allocate 装饰器", cast);
+    expect(falseAll.mentionAll).toBe(false);
+
+    const rendered = renderMarkdownHtml("完全赞同@陆锋的方案", ["陆锋", "周澈"]);
+    expect(rendered).toContain('<span class="mention-chip">@陆锋</span>的方案');
+  });
+
+  test("ImpersonationStreamGuard preserves bold Markdown role summaries while blocking forged speaker headers", () => {
+    const summaryGuard = new ImpersonationStreamGuard("沈知", ["林岚", "陆锋"]);
+    const legitimateSummary = [
+      "综合本轮讨论，行动分工如下：\n",
+      "**林岚**：负责收敛 MVP 首期需求边界\n",
+      "**陆锋**：负责补充极端并发压力测试清单\n",
+      "- 林岚：下周二前输出用户故事",
+    ];
+    for (const chunk of legitimateSummary) {
+      const res = summaryGuard.push(chunk);
+      expect(res.impersonationDetected).toBe(false);
+    }
+    const summaryFlushed = summaryGuard.flush();
+    expect(summaryFlushed.impersonationDetected).toBe(false);
+    expect(summaryFlushed.finalContent).toContain("**林岚**：负责收敛 MVP 首期需求边界");
+    expect(summaryFlushed.finalContent).toContain("**陆锋**：负责补充极端并发压力测试清单");
+
+    const roleplayGuard = new ImpersonationStreamGuard("周澈", ["林岚", "陆锋"]);
+    roleplayGuard.push("架构侧我的建议如上。\n\n陆锋（红队挑刺官）：我不同意这个乐观假设！");
+    const roleplayFlushed = roleplayGuard.flush();
+    expect(roleplayFlushed.impersonationDetected).toBe(true);
+    expect(roleplayFlushed.finalContent).toBe("架构侧我的建议如上。");
+  });
+
+  test("blocks SSRF private/loopback/metadata URLs in webTools", async () => {
+    expect(isSafePublicHttpUrl("http://127.0.0.1:3456/api/bootstrap").ok).toBe(false);
+    expect(isSafePublicHttpUrl("http://localhost:11434/api/tags").ok).toBe(false);
+    expect(isSafePublicHttpUrl("http://169.254.169.254/latest/meta-data/").ok).toBe(false);
+    expect(isSafePublicHttpUrl("http://192.168.1.10/admin").ok).toBe(false);
+    expect(isSafePublicHttpUrl("http://10.0.0.5:8080").ok).toBe(false);
+    expect(isSafePublicHttpUrl("http://[::1]:3456").ok).toBe(false);
+    expect(isSafePublicHttpUrl("file:///etc/passwd").ok).toBe(false);
+    expect(isSafePublicHttpUrl("https://example.com/docs/spec").ok).toBe(true);
+
+    const blockedPage = await executeReadWebpage("http://127.0.0.1:3456/api/bootstrap");
+    expect(blockedPage.content).toContain("拦截");
+  });
+
+  test("nudgeSingleAgent resumes cleanly even after room reached paused_limit", async () => {
+    const db = new AppDatabase(":memory:");
+    db.saveSettings({
+      defaultProviderId: "demo",
+      defaultModel: "council-simulator-v1",
+      moderatorProviderId: "demo",
+      moderatorModel: "council-simulator-v1",
+    });
+    const roster = db.listRosterAgents();
+    const lead = roster[0]!;
+    const architect = roster[1]!;
+    const room = db.createRoom({
+      title: "上限后手动点将测试",
+      topic: "验证 paused_limit 后点单人发言不会立刻重回暂停",
+      maxRelayTurns: 1,
+      rosterAgentIds: [lead.id, architect.id],
+    });
+
+    const relay = new RelayEngine(db);
+    await relay.postHostMessage(room.id, `@${lead.name} 先谈谈想法`);
+    await waitForRoomIdle(db, room.id);
+
+    expect(db.getRoom(room.id)?.relayStatus).toBe("paused_limit");
+    const countBeforeNudge = db.listMessages(room.id).length;
+
+    await relay.nudgeSingleAgent(room.id, architect.id);
+    await waitForRoomIdle(db, room.id);
+
+    const afterMessages = db.listMessages(room.id);
+    expect(afterMessages.length).toBeGreaterThan(countBeforeNudge);
+    expect(afterMessages.some((msg) => msg.senderId === architect.id && msg.status === "complete")).toBe(
+      true,
+    );
+  });
+
+  test("forks room at historical message node with exact snapshot state while leaving original room intact", async () => {
+    const db = new AppDatabase(":memory:");
+    const relay = new RelayEngine(db);
+    const handler = createAppHandler({
+      db,
+      relay,
+      publicDir: resolve(import.meta.dir, "../public"),
+    });
+
+    const roster = db.listRosterAgents();
+    const room = db.createRoom({
+      title: "主干方案群",
+      topic: "测试历史节点无损分支克隆",
+      rosterAgentIds: [roster[0]!.id, roster[1]!.id],
+      ephemeralAgents: [
+        {
+          name: "方律",
+          avatar: "⚖️",
+          color: "#7c3aed",
+          title: "法务顾问",
+          systemPrompt: "你是法务顾问。",
+          strengths: ["合规"],
+          providerId: null,
+          model: null,
+          temperature: 0.5,
+          allowWebSearch: false,
+        },
+      ],
+    });
+
+    const m1 = db.createMessage({
+      roomId: room.id,
+      senderType: "host",
+      senderId: "host",
+      senderName: "群主",
+      senderAvatar: "👤",
+      senderColor: "#0f172a",
+      content: "请先输出 v1 架构草案",
+      status: "complete",
+    });
+    const m2 = db.createMessage({
+      roomId: room.id,
+      senderType: "agent",
+      senderId: roster[1]!.id,
+      senderName: roster[1]!.name,
+      senderAvatar: roster[1]!.avatar,
+      senderColor: roster[1]!.color,
+      content: "已建立 v1 版本",
+      status: "complete",
+    });
+    const createdDoc = db.createArtifactWithSnapshot({
+      roomId: room.id,
+      title: "架构规范",
+      content: "# 架构规范\n- 版本: v1 ($100 budget)",
+      authorType: "agent",
+      authorId: roster[1]!.id,
+      authorName: roster[1]!.name,
+      messageId: m2.id,
+      summary: "创建 v1",
+    });
+    db.updateMessage(m2.id, {
+      artifactChanges: [
+        {
+          artifactId: createdDoc.artifact.id,
+          artifactTitle: createdDoc.artifact.title,
+          snapshotId: createdDoc.snapshot.id,
+          version: 1,
+          action: "created",
+          summary: "创建 v1",
+        },
+      ],
+    });
+
+    const m3 = db.createMessage({
+      roomId: room.id,
+      senderType: "agent",
+      senderId: roster[0]!.id,
+      senderName: roster[0]!.name,
+      senderAvatar: roster[0]!.avatar,
+      senderColor: roster[0]!.color,
+      content: "已升级到 v2 版本",
+      status: "complete",
+    });
+    db.updateArtifactWithSnapshot({
+      artifactId: createdDoc.artifact.id,
+      content: "# 架构规范\n- 版本: v2 (重型分布式)",
+      authorType: "agent",
+      authorId: roster[0]!.id,
+      authorName: roster[0]!.name,
+      messageId: m3.id,
+      action: "patched",
+      summary: "升级 v2",
+    });
+
+    const forkRes = await handler(
+      new Request(`http://local/api/rooms/${room.id}/fork`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          upToMessageId: m2.id,
+          title: "轻量化平行分支",
+        }),
+      }),
+    );
+    expect(forkRes.status).toBe(201);
+    const forkJson = (await forkRes.json()) as { room: { id: string; title: string } };
+    const forkedRoomId = forkJson.room.id;
+
+    expect(forkJson.room.title).toBe("轻量化平行分支");
+    expect(db.listMessages(room.id).length).toBe(3);
+    expect(db.listArtifacts(room.id)[0]?.currentVersion).toBe(2);
+
+    const forkedMsgs = db.listMessages(forkedRoomId);
+    expect(forkedMsgs.length).toBe(2);
+    expect(forkedMsgs[0]?.content).toBe(m1.content);
+
+    const forkedDocs = db.listArtifacts(forkedRoomId);
+    expect(forkedDocs.length).toBe(1);
+    expect(forkedDocs[0]?.currentVersion).toBe(1);
+    expect(forkedDocs[0]?.content).toContain("v1 ($100 budget)");
+
+    const origEphemeral = db.getRoomCast(room.id).find((ag) => ag.scope === "ephemeral");
+    const forkEphemeral = db.getRoomCast(forkedRoomId).find((ag) => ag.scope === "ephemeral");
+    expect(origEphemeral && forkEphemeral && origEphemeral.id !== forkEphemeral.id).toBe(true);
+  });
+
+  test("preserves literal $ signs in patch_artifact, rejects ambiguous multi-match patches, and finishes final synthesis after 5 tool rounds", async () => {
+    const db = new AppDatabase(":memory:");
+    const mockProvider = db.upsertProvider({
+      id: "mock-openai",
+      name: "Mock OpenAI",
+      protocol: "openai",
+      baseUrl: "http://mock.local/v1",
+      apiKey: "sk-mock",
+      models: ["mock-gpt"],
+      enabled: true,
+    });
+    db.saveSettings({
+      defaultProviderId: mockProvider.id,
+      defaultModel: "mock-gpt",
+      moderatorProviderId: "demo",
+      moderatorModel: "council-simulator-v1",
+    });
+
+    const architect = db.listRosterAgents().find((ag) => ag.name === "周澈")!;
+    const room = db.createRoom({
+      title: "工具鲁棒性测试",
+      topic: "测试 patch_artifact 特殊字符与 5 轮工具调用收尾",
+      maxRelayTurns: 1,
+      rosterAgentIds: [architect.id],
+    });
+    db.createArtifactWithSnapshot({
+      roomId: room.id,
+      title: "配置清单",
+      content: "## 预算\nPRICE_PLACEHOLDER\n\n## 备注\nDUP_LINE\nDUP_LINE",
+      authorType: "host",
+      authorId: "host",
+      authorName: "群主",
+      messageId: null,
+      summary: "初始配置",
+    });
+
+    const originalFetch = globalThis.fetch;
+    let callRound = 0;
+    const toolResultsSeenByLlm: string[] = [];
+    try {
+      globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const reqBody = JSON.parse(String(init?.body ?? "{}")) as {
+          messages?: Array<{ role: string; content?: string }>;
+          tools?: unknown[];
+        };
+        const latestTools = (reqBody.messages ?? []).filter((m) => m.role === "tool");
+        if (latestTools.length > 0) {
+          toolResultsSeenByLlm.push(String(latestTools[latestTools.length - 1]?.content ?? ""));
+        }
+
+        let sseLines: string[];
+        if (callRound === 0) {
+          // Ambiguous patch (DUP_LINE appears twice)
+          const args = JSON.stringify({
+            artifactTitleOrId: "配置清单",
+            targetText: "DUP_LINE",
+            replacementText: "FIXED",
+          });
+          sseLines = [
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      { index: 0, id: "c0", function: { name: "patch_artifact", arguments: args } },
+                    ],
+                  },
+                },
+              ],
+            })}`,
+            "",
+            "data: [DONE]",
+            "",
+          ];
+        } else if (callRound === 1) {
+          // Literal $& and $$VAR replacement
+          const args = JSON.stringify({
+            artifactTitleOrId: "配置清单",
+            targetText: "PRICE_PLACEHOLDER",
+            replacementText: "单价 $100，正则替换符 $& 与环境变量 $$HOME 均原样保留",
+            summary: "写入含美元符配置",
+          });
+          sseLines = [
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      { index: 0, id: "c1", function: { name: "patch_artifact", arguments: args } },
+                    ],
+                  },
+                },
+              ],
+            })}`,
+            "",
+            "data: [DONE]",
+            "",
+          ];
+        } else if (callRound < 5) {
+          // Rounds 2, 3, 4: call read_artifact to exhaust all 5 tool rounds
+          const args = JSON.stringify({ artifactTitleOrId: "配置清单" });
+          sseLines = [
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: `c${callRound}`,
+                        function: { name: "read_artifact", arguments: args },
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}`,
+            "",
+            "data: [DONE]",
+            "",
+          ];
+        } else {
+          // Round 5: guaranteed final synthesis round (tools omitted!)
+          expect(reqBody.tools).toBeUndefined();
+          sseLines = [
+            `data: ${JSON.stringify({
+              choices: [{ delta: { content: "已完成 5 轮工具核验并精确写入含 $ 符号的配置。" } }],
+            })}`,
+            "",
+            "data: [DONE]",
+            "",
+          ];
+        }
+        callRound += 1;
+        return new Response(sseLines.join("\n"), {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }) as unknown as typeof fetch;
+
+      const relay = new RelayEngine(db);
+      await relay.postHostMessage(room.id, "@周澈 请更新配置清单");
+      await waitForRoomIdle(db, room.id);
+
+      expect(callRound).toBe(6);
+      expect(toolResultsSeenByLlm[0]).toContain("出现了多次");
+      const updatedDoc = db.findArtifactByTitleOrId(room.id, "配置清单")!;
+      expect(updatedDoc.content).toContain("单价 $100，正则替换符 $& 与环境变量 $$HOME 均原样保留");
+
+      const agentMsg = db
+        .listMessages(room.id)
+        .find((m) => m.senderType === "agent" && m.senderId === architect.id)!;
+      expect(agentMsg.content).toBe("已完成 5 轮工具核验并精确写入含 $ 符号的配置。");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("assigns adversarial Pro/Con/Synthesis phases in debate mode and auto-compacts on high token volume", async () => {
+    const db = new AppDatabase(":memory:");
+    db.saveSettings({
+      defaultProviderId: "demo",
+      defaultModel: "council-simulator-v1",
+      moderatorProviderId: "demo",
+      moderatorModel: "council-simulator-v1",
+      contextSummaryThreshold: 50,
+    });
+    const roster = db.listRosterAgents();
+    const picked = roster.filter((ag) => ["林岚", "周澈", "陆锋", "沈知"].includes(ag.name));
+    const room = db.createRoom({
+      title: "红蓝抗辩与长文本压缩测试",
+      topic: "评估微服务拆分边界",
+      discussionMode: "debate",
+      maxRelayTurns: 6,
+      rosterAgentIds: picked.map((ag) => ag.id),
+    });
+
+    const relay = new RelayEngine(db);
+    await relay.postHostMessage(room.id, "请针对是否首期拆分微服务展开正反交锋并最终收敛");
+    await waitForRoomIdle(db, room.id);
+
+    const agentMsgs = db.listMessages(room.id).filter((msg) => msg.senderType === "agent");
+    const phaseTags = agentMsgs.map((msg) => msg.meta?.phaseTag);
+    expect(phaseTags).toContain("正方建构");
+    expect(phaseTags).toContain("反方质询");
+    expect(phaseTags[phaseTags.length - 1]).toBe("辩论收敛");
+
+    // Append large messages totaling >10,000 estimated tokens while message count remains well below 50
+    const bigBlock = "架构压测数据与长日志分析明细 ".repeat(1800);
+    for (let idx = 0; idx < 4; idx += 1) {
+      db.createMessage({
+        roomId: room.id,
+        senderType: "agent",
+        senderId: picked[0]!.id,
+        senderName: picked[0]!.name,
+        senderAvatar: picked[0]!.avatar,
+        senderColor: picked[0]!.color,
+        content: bigBlock,
+        status: "complete",
+      });
+    }
+    const autoSummary = await relay.compactRoomHistoryIfNeeded(room.id, false);
+    expect(autoSummary).not.toBeNull();
+    expect(autoSummary!.upToSeq).toBeGreaterThan(0);
   });
 });

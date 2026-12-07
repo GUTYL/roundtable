@@ -71,6 +71,23 @@ html, body, #app {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+}
+
+.room-search-input {
+  width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  font-size: 12.5px;
+  color: var(--text-primary);
+  outline: none;
+}
+
+.room-search-input:focus {
+  border-color: var(--accent);
+  background: var(--bg-panel);
 }
 
 .brand-logo {
@@ -352,6 +369,29 @@ html, body, #app {
   color: #93c5fd;
 }
 
+.msg-row.host .md-content blockquote {
+  color: #cbd5e1;
+  border-left-color: #60a5fa;
+}
+
+.msg-row.host .md-content code {
+  background: rgba(255, 255, 255, 0.14);
+  color: #f1f5f9;
+}
+
+.msg-row.host .md-content a {
+  color: #93c5fd;
+}
+
+.msg-row.host .md-table th,
+.msg-row.host .md-table td {
+  border-color: #334155;
+}
+
+.msg-row.host .md-table th {
+  background: rgba(255, 255, 255, 0.08);
+}
+
 .msg-notice {
   align-self: center;
   font-size: 12px;
@@ -403,13 +443,15 @@ html, body, #app {
 
 .msg-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 4px;
   opacity: 0;
   transition: opacity 0.15s;
 }
 
-.msg-row:hover .msg-actions {
+.msg-row:hover .msg-actions,
+.msg-row:focus-within .msg-actions {
   opacity: 1;
 }
 
@@ -738,10 +780,79 @@ html, body, #app {
   background: #0f172a;
   color: #e2e8f0;
   padding: 10px 12px;
-  border-radius: var(--radius-sm);
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+  margin: 0;
   overflow-x: auto;
   font-size: 12.5px;
 }
+
+.code-block-wrap {
+  margin: 8px 0;
+  border: 1px solid #1e293b;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: #0f172a;
+}
+
+.code-block-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 10px;
+  background: #1e293b;
+  border-bottom: 1px solid #334155;
+  font-size: 11.5px;
+  color: #94a3b8;
+}
+
+.code-lang {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  text-transform: lowercase;
+}
+
+.code-copy-btn {
+  color: #cbd5e1;
+  font-size: 11px;
+}
+
+.code-copy-btn:hover {
+  color: #ffffff;
+  text-decoration: none;
+}
+
+.md-table-wrap {
+  margin: 8px 0;
+  overflow-x: auto;
+}
+
+.md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.md-table th,
+.md-table td {
+  border: 1px solid var(--border-strong);
+  padding: 6px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.md-table th {
+  background: var(--bg-subtle);
+  font-weight: 700;
+}
+
+.md-table tbody tr:nth-child(even) {
+  background: rgba(241, 245, 249, 0.45);
+}
+
+.msg-row.host .md-table tbody tr:nth-child(even) {
+  background: rgba(255, 255, 255, 0.03);
+}
+
 .md-content code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   background: rgba(148, 163, 184, 0.2);
@@ -876,8 +987,174 @@ html, body, #app {
   animation: pulseBadge 0.9s infinite;
 }
 
+.mode-select {
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mode-select:hover {
+  border-color: var(--accent);
+}
+
+.phase-badge.blind {
+  background: #ede9fe;
+  color: #5b21b6;
+  border-color: #ddd6fe;
+}
+
+.phase-badge.synthesis {
+  background: #dcfce7;
+  color: #166534;
+  border-color: #bbf7d0;
+}
+
+.phase-badge.debate {
+  background: #fef3c7;
+  color: #92400e;
+  border-color: #fde68a;
+}
+
+.phase-badge.debate-pro {
+  background: #dbeafe;
+  color: #1e40af;
+  border-color: #bfdbfe;
+}
+
+.phase-badge.debate-con {
+  background: #fee2e2;
+  color: #991b1b;
+  border-color: #fecaca;
+}
+
+.composer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.composer-attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid #bfdbfe;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.composer-attachment-chip button {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+  opacity: 0.75;
+}
+
+.composer-attachment-chip button:hover {
+  opacity: 1;
+}
+
+.composer-wrap.drag-over {
+  background: var(--accent-soft);
+  outline: 2px dashed var(--accent);
+  outline-offset: -4px;
+}
+
+.sse-offline-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--warning-soft);
+  color: var(--warning);
+  border: 1px solid #fde68a;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.telemetry-badge {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  opacity: 0.85;
+}
+
+.relay-bar.idle-note {
+  background: #f8fafc;
+  border-top: 1px solid var(--border-color);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.quick-chip.directive-chip {
+  border-color: #cbd5e1;
+  background: #f1f5f9;
+  color: #0f172a;
+}
+
+.quick-chip.directive-chip:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.quick-chip.doc-ref-chip {
+  border-color: #bae6fd;
+  background: #f0f9ff;
+  color: #0369a1;
+}
+
+.scroll-bottom-btn {
+  align-self: center;
+  margin: -38px auto 8px;
+  z-index: 25;
+  padding: 5px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: var(--shadow-md);
+  cursor: pointer;
+}
+
+.scroll-bottom-btn:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.guide-section {
+  padding: 10px 14px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background: #f8fafc;
+}
+
+.guide-section h3 {
+  margin-top: 2px;
+}
+
 @media (max-width: 1080px) {
   .workbench {
     grid-template-columns: 230px minmax(0, 1fr) 320px;
+  }
+}
+
+@media (pointer: coarse) {
+  .msg-actions {
+    opacity: 1;
   }
 }

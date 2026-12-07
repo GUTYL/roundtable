@@ -1,14 +1,16 @@
-import type {
-  Agent,
-  Artifact,
-  ArtifactSnapshot,
-  CastRecommendationItem,
-  GlobalSettings,
-  Message,
-  ProviderConfig,
-  RoomSummary,
-  ServerEvent,
-  StageSummary,
+import {
+  BUILTIN_PROVIDER_IDS,
+  type Agent,
+  type Artifact,
+  type ArtifactSnapshot,
+  type CastRecommendationItem,
+  type DiscussionMode,
+  type GlobalSettings,
+  type Message,
+  type ProviderConfig,
+  type RoomSummary,
+  type ServerEvent,
+  type StageSummary,
 } from "../shared/types";
 import { apiClient } from "./api";
 import { escapeHtml, renderLineDiffHtml, renderMarkdownHtml } from "./markdown";
@@ -23,6 +25,7 @@ type ModalState =
       topic: string;
       title: string;
       initialMessage: string;
+      discussionMode: DiscussionMode;
       maxRelayTurns: number;
       selectedRosterIds: Set<string>;
       ephemeralDrafts: Array<Omit<Agent, "id" | "createdAt">>;
@@ -34,6 +37,15 @@ type ModalState =
   | { kind: "edit_cast_agent"; agent: Agent }
   | { kind: "add_ephemeral_to_room"; roomId: string }
   | {
+      kind: "edit_room";
+      roomId: string;
+      title: string;
+      topic: string;
+      discussionMode: DiscussionMode;
+      maxRelayTurns: number;
+    }
+  | { kind: "guide" }
+  | {
       kind: "rollback_confirm";
       roomId: string;
       message: Message;
@@ -41,18 +53,37 @@ type ModalState =
       editedContent: string;
       affectedArtifacts: number;
       rollbackArtifacts: boolean;
+    }
+  | {
+      kind: "fork_room";
+      roomId: string;
+      message: Message;
+      title: string;
+      initialMessage: string;
     };
+
+interface ComposerAttachment {
+  id: string;
+  name: string;
+  lang: string;
+  content: string;
+  truncated: boolean;
+  originalLength: number;
+}
 
 interface WorkbenchState {
   settings: GlobalSettings | null;
   providers: ProviderConfig[];
   roster: Agent[];
   rooms: RoomSummary[];
+  roomSearchQuery: string;
   activeRoomId: string | null;
   messages: Message[];
   artifacts: Artifact[];
   stageSummary: StageSummary | null;
   unreadByRoom: Map<string, number>;
+  sseConnected: boolean;
+  composerAttachments: ComposerAttachment[];
   rightCollapsed: boolean;
   drawerTab: DrawerTab;
   activeArtifactId: string | null;
@@ -78,11 +109,14 @@ const state: WorkbenchState = {
   providers: [],
   roster: [],
   rooms: [],
+  roomSearchQuery: "",
   activeRoomId: null,
   messages: [],
   artifacts: [],
   stageSummary: null,
   unreadByRoom: new Map(),
+  sseConnected: true,
+  composerAttachments: [],
   rightCollapsed: false,
   drawerTab: "artifacts",
   activeArtifactId: null,
@@ -108,13 +142,125 @@ let leftSidebarEl!: HTMLElement;
 let roomHeaderEl!: HTMLElement;
 let summaryBannerEl!: HTMLElement;
 let timelineEl!: HTMLElement;
+let scrollBottomBtnEl!: HTMLButtonElement;
 let relayBarEl!: HTMLElement;
+let composerWrapEl!: HTMLElement;
+let composerAttachmentsEl!: HTMLElement;
 let quickMentionsEl!: HTMLElement;
 let mentionMenuEl!: HTMLElement;
 let composerInputEl!: HTMLTextAreaElement;
+let attachFileBtnEl!: HTMLButtonElement;
+let attachFileInputEl!: HTMLInputElement;
 let sendBtnEl!: HTMLButtonElement;
 let rightDrawerEl!: HTMLElement;
 let modalRootEl!: HTMLElement;
+
+const pendingDeltaMessageIds = new Set<string>();
+let deltaFlushRafId: number | null = null;
+
+interface ScenarioTemplate {
+  key: string;
+  badge: string;
+  title: string;
+  topic: string;
+  discussionMode: DiscussionMode;
+  maxRelayTurns: number;
+  preferredNames: string[];
+  initialMessage: string;
+}
+
+const SCENARIO_TEMPLATES: ScenarioTemplate[] = [
+  {
+    key: "council_arch",
+    badge: "🏛️ 技术选型 · 议会盲答",
+    title: "核心技术架构选型合议",
+    topic:
+      "我们要构建一套支持多端实时协作与离线编辑的知识库系统，需要在本地优先同步引擎与传统中心化读写架构之间做出首期技术选型，请综合评估复杂度、演进风险与成本。",
+    discussionMode: "council",
+    maxRelayTurns: 6,
+    preferredNames: ["林岚", "周澈", "陆锋", "顾言", "沈知"],
+    initialMessage:
+      "请各自在互不参考他人意见的前提下，独立给出首期架构选型主张、最大隐性风险及止损指标，最后由主笔横向比对产出决策矩阵并写入共享文档。",
+  },
+  {
+    key: "debate_mvp",
+    badge: "⚔️ 产品 MVP · 红蓝挑刺",
+    title: "AI 产品冷启动红蓝压力测试",
+    topic:
+      "计划面向独立开发者推出一款自动化代码审查与上线前风控订阅工具，定位于月付 SaaS，需要验证真实付费意愿、同质化壁垒与误报信任危机。",
+    discussionMode: "debate",
+    maxRelayTurns: 6,
+    preferredNames: ["林岚", "陆锋", "顾言", "苏禾", "沈知"],
+    initialMessage:
+      "请围绕“该方向能否跑通高留存 MVP”展开正反交锋，专门刺破盲目乐观假设，最后把核心防线与验证指标沉淀到共享文档。",
+  },
+  {
+    key: "free_design",
+    badge: "📐 系统设计 · 协同写文档",
+    title: "高可靠任务编排系统设计",
+    topic:
+      "设计一套支持失败暂停恢复、幂等重试与人工接管的异步长任务调度服务，需明确状态机边界、数据表结构与异常降级策略。",
+    discussionMode: "free",
+    maxRelayTurns: 6,
+    preferredNames: ["周澈", "陆锋", "苏禾", "沈知"],
+    initialMessage:
+      "请先从架构边界切入拆解核心状态机，再由红队挑刺并发与重入死角，并协同创建一份《系统设计规范》共享文档。",
+  },
+  {
+    key: "round_research",
+    badge: "🔄 方向破局 · 全员轮询",
+    title: "新业务切入点全员头脑风暴",
+    topic:
+      "团队希望在本地优先效率工具赛道寻找一个研发周期不超过 4 周的差异化切入点，兼顾口碑传播与商业化自给自足。",
+    discussionMode: "round_robin",
+    maxRelayTurns: 6,
+    preferredNames: ["林岚", "陈默", "苏禾", "顾言", "沈知"],
+    initialMessage: "@全体 请依次从你们各自的专业视角给出最看好的一个具体切入场景及一条硬性取舍原则。",
+  },
+];
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand fallback for non-localhost HTTP origins (e.g., WSL2 LAN IP)
+  }
+  try {
+    const helper = document.createElement("textarea");
+    helper.value = text;
+    helper.setAttribute("readonly", "true");
+    helper.style.position = "fixed";
+    helper.style.top = "-9999px";
+    helper.style.left = "-9999px";
+    document.body.appendChild(helper);
+    helper.select();
+    const copied = document.execCommand("copy");
+    helper.remove();
+    return copied;
+  } catch {
+    return false;
+  }
+}
+
+function resizeComposerInput(): void {
+  if (!composerInputEl) {
+    return;
+  }
+  composerInputEl.style.height = "auto";
+  const targetHeight = Math.min(180, Math.max(62, composerInputEl.scrollHeight));
+  composerInputEl.style.height = `${targetHeight}px`;
+}
+
+function updateScrollBottomButton(): void {
+  if (!timelineEl || !scrollBottomBtnEl) {
+    return;
+  }
+  const distance = timelineEl.scrollHeight - timelineEl.scrollTop - timelineEl.clientHeight;
+  scrollBottomBtnEl.style.display = distance > 220 ? "inline-flex" : "none";
+}
 
 function getActiveRoom(): RoomSummary | null {
   if (!state.activeRoomId) {
@@ -145,6 +291,110 @@ function notifyToast(text: string, isError = false): void {
   setTimeout(() => banner.remove(), 3200);
 }
 
+function inferCodeLangFromFilename(filename: string): string {
+  const ext = (filename.split(".").pop() ?? "").toLowerCase();
+  const map: Record<string, string> = {
+    ts: "ts",
+    tsx: "tsx",
+    js: "js",
+    jsx: "jsx",
+    py: "python",
+    go: "go",
+    rs: "rust",
+    java: "java",
+    sql: "sql",
+    json: "json",
+    yaml: "yaml",
+    yml: "yaml",
+    toml: "toml",
+    sh: "bash",
+    css: "css",
+    html: "html",
+    xml: "xml",
+    csv: "csv",
+    md: "markdown",
+    markdown: "markdown",
+    log: "text",
+    txt: "text",
+  };
+  return map[ext] ?? "text";
+}
+
+function renderComposerAttachments(): void {
+  if (!composerAttachmentsEl) {
+    return;
+  }
+  if (state.composerAttachments.length === 0) {
+    composerAttachmentsEl.style.display = "none";
+    composerAttachmentsEl.innerHTML = "";
+    return;
+  }
+  composerAttachmentsEl.style.display = "flex";
+  composerAttachmentsEl.innerHTML = state.composerAttachments
+    .map((att) => {
+      const sizeLabel =
+        att.originalLength >= 1000
+          ? `${(att.originalLength / 1000).toFixed(1)}k 字`
+          : `${att.originalLength} 字`;
+      return `
+        <span class="composer-attachment-chip" title="${escapeHtml(att.name)}">
+          <span>📎 ${escapeHtml(att.name)} (${sizeLabel}${att.truncated ? " · 已截断" : ""})</span>
+          <button type="button" data-remove-att="${escapeHtml(att.id)}" title="移除此附件">✕</button>
+        </span>
+      `;
+    })
+    .join("");
+  composerAttachmentsEl.querySelectorAll<HTMLElement>("[data-remove-att]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.composerAttachments = state.composerAttachments.filter(
+        (item) => item.id !== btn.dataset.removeAtt,
+      );
+      renderComposerAttachments();
+    });
+  });
+}
+
+async function ingestAttachedFiles(files: FileList | File[]): Promise<void> {
+  const MAX_SINGLE_FILE_CHARS = 20000;
+  const MAX_ATTACHMENTS = 5;
+  const list = Array.from(files);
+  for (const file of list) {
+    if (state.composerAttachments.length >= MAX_ATTACHMENTS) {
+      notifyToast(`单条消息最多附加 ${MAX_ATTACHMENTS} 个文件`, true);
+      break;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      notifyToast(`文件「${file.name}」超过 2MB，建议裁剪或导入为共享文档`, true);
+      continue;
+    }
+    try {
+      const rawText = await file.text();
+      if (rawText.includes("\u0000")) {
+        notifyToast(`暂不支持二进制文件「${file.name}」，请附加代码、日志、配置或文档文本`, true);
+        continue;
+      }
+      const trimmed = rawText.replace(/\r\n/g, "\n").trim();
+      if (!trimmed) {
+        notifyToast(`文件「${file.name}」内容为空`, true);
+        continue;
+      }
+      const truncated = trimmed.length > MAX_SINGLE_FILE_CHARS;
+      state.composerAttachments.push({
+        id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        name: file.name,
+        lang: inferCodeLangFromFilename(file.name),
+        content: truncated ? trimmed.slice(0, MAX_SINGLE_FILE_CHARS) : trimmed,
+        truncated,
+        originalLength: trimmed.length,
+      });
+    } catch {
+      notifyToast(`读取文件「${file.name}」失败`, true);
+    }
+  }
+  renderComposerAttachments();
+  composerInputEl?.focus();
+}
+
 function mountSkeleton(): void {
   const appContainer = document.getElementById("app")!;
   appContainer.innerHTML = `
@@ -154,15 +404,31 @@ function mountSkeleton(): void {
         <header class="room-header" id="room-header"></header>
         <div id="summary-banner-slot"></div>
         <section class="timeline" id="timeline"></section>
+        <button id="scroll-bottom-btn" class="scroll-bottom-btn" style="display:none;" title="回到最新讨论位置">⬇️ 回到底部</button>
         <div id="relay-bar-slot"></div>
         <footer class="composer-wrap" id="composer-wrap">
           <div class="mention-menu" id="mention-menu" style="display:none;"></div>
           <div class="quick-mentions" id="quick-mentions"></div>
+          <div class="composer-attachments" id="composer-attachments" style="display:none;"></div>
           <div class="composer-row">
+            <input
+              type="file"
+              id="composer-file-input"
+              multiple
+              accept=".md,.markdown,.txt,.json,.csv,.log,.ts,.tsx,.js,.jsx,.py,.go,.rs,.java,.sql,.yaml,.yml,.toml,.html,.css,.sh,.xml,.c,.cpp,.h"
+              style="display:none;"
+            />
+            <button
+              type="button"
+              id="attach-file-btn"
+              class="btn"
+              style="height:42px;padding:0 11px;"
+              title="附加本地代码、日志、配置或文档供全体角色审阅（支持拖拽文件到输入框）"
+            >📎 附件</button>
             <textarea
               id="composer-input"
               class="composer-input"
-              placeholder="输入想法或问题，输入 @ 点名特定角色或 @全体（Enter 发送，Shift+Enter 换行）"
+              placeholder="输入想法或问题，输入 @ 点名特定角色或 @全体，支持拖拽附加代码/日志/文档（Enter 发送，Shift+Enter 换行）"
             ></textarea>
             <button id="send-btn" class="btn btn-primary" style="height:42px;padding:0 18px;">发送</button>
           </div>
@@ -178,18 +444,121 @@ function mountSkeleton(): void {
   roomHeaderEl = document.getElementById("room-header")!;
   summaryBannerEl = document.getElementById("summary-banner-slot")!;
   timelineEl = document.getElementById("timeline")!;
+  scrollBottomBtnEl = document.getElementById("scroll-bottom-btn") as HTMLButtonElement;
   relayBarEl = document.getElementById("relay-bar-slot")!;
+  composerWrapEl = document.getElementById("composer-wrap")!;
+  composerAttachmentsEl = document.getElementById("composer-attachments")!;
   quickMentionsEl = document.getElementById("quick-mentions")!;
   mentionMenuEl = document.getElementById("mention-menu")!;
   composerInputEl = document.getElementById("composer-input") as HTMLTextAreaElement;
+  attachFileBtnEl = document.getElementById("attach-file-btn") as HTMLButtonElement;
+  attachFileInputEl = document.getElementById("composer-file-input") as HTMLInputElement;
   sendBtnEl = document.getElementById("send-btn") as HTMLButtonElement;
   rightDrawerEl = document.getElementById("right-drawer")!;
   modalRootEl = document.getElementById("modal-root")!;
 
   composerInputEl.addEventListener("input", handleComposerInput);
   composerInputEl.addEventListener("keydown", handleComposerKeydown);
+  attachFileBtnEl.addEventListener("click", () => {
+    if (getActiveRoom()) {
+      attachFileInputEl.click();
+    }
+  });
+  attachFileInputEl.addEventListener("change", () => {
+    if (attachFileInputEl.files && attachFileInputEl.files.length > 0) {
+      void ingestAttachedFiles(attachFileInputEl.files);
+      attachFileInputEl.value = "";
+    }
+  });
+  composerWrapEl.addEventListener("dragover", (event) => {
+    if (!getActiveRoom() || !event.dataTransfer?.types.includes("Files")) {
+      return;
+    }
+    event.preventDefault();
+    composerWrapEl.classList.add("drag-over");
+  });
+  composerWrapEl.addEventListener("dragleave", (event) => {
+    if (event.relatedTarget && composerWrapEl.contains(event.relatedTarget as Node)) {
+      return;
+    }
+    composerWrapEl.classList.remove("drag-over");
+  });
+  composerWrapEl.addEventListener("drop", (event) => {
+    composerWrapEl.classList.remove("drag-over");
+    if (!getActiveRoom() || !event.dataTransfer?.files.length) {
+      return;
+    }
+    event.preventDefault();
+    void ingestAttachedFiles(event.dataTransfer.files);
+  });
   sendBtnEl.addEventListener("click", () => {
     void submitHostMessage();
+  });
+  timelineEl.addEventListener("scroll", updateScrollBottomButton);
+  scrollBottomBtnEl.addEventListener("click", () => {
+    scrollToTimelineBottom(true);
+  });
+
+  let backdropMouseDownTarget: EventTarget | null = null;
+  modalRootEl.addEventListener("mousedown", (event) => {
+    backdropMouseDownTarget = event.target;
+  });
+  modalRootEl.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement | null;
+    if (
+      target &&
+      target.classList.contains("modal-backdrop") &&
+      backdropMouseDownTarget === target &&
+      state.modal.kind !== "none"
+    ) {
+      closeModal();
+    }
+    backdropMouseDownTarget = null;
+  });
+
+  document.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement | null;
+    const copyCodeBtn = target?.closest<HTMLButtonElement>("[data-copy-code]");
+    if (!copyCodeBtn) {
+      return;
+    }
+    const codeEl = copyCodeBtn.closest(".code-block-wrap")?.querySelector("pre code");
+    if (!codeEl) {
+      return;
+    }
+    void copyTextToClipboard(codeEl.textContent ?? "").then((ok) => {
+      if (ok) {
+        const prev = copyCodeBtn.textContent;
+        copyCodeBtn.textContent = "✅ 已复制";
+        setTimeout(() => {
+          copyCodeBtn.textContent = prev;
+        }, 1400);
+      } else {
+        notifyToast("复制失败，请手动选中复制", true);
+      }
+    });
+  });
+
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !event.isComposing && state.modal.kind !== "none") {
+      event.preventDefault();
+      closeModal();
+      return;
+    }
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      event.key.toLowerCase() === "s" &&
+      state.modal.kind === "none" &&
+      state.drawerTab === "artifacts" &&
+      state.docMode === "edit" &&
+      state.activeArtifactId
+    ) {
+      const saveBtn = rightDrawerEl.querySelector<HTMLButtonElement>("#btn-save-doc-edit");
+      if (saveBtn) {
+        event.preventDefault();
+        saveBtn.click();
+      }
+    }
   });
 }
 
@@ -241,6 +610,7 @@ function scrollToTimelineBottom(force = false): void {
   if (force || distance < 160) {
     timelineEl.scrollTop = timelineEl.scrollHeight;
   }
+  updateScrollBottomButton();
 }
 
 function renderRoomStage(): void {
@@ -251,81 +621,75 @@ function renderRoomStage(): void {
   renderTimeline();
   renderRelayBar();
   renderQuickMentions();
+  renderComposerAttachments();
   renderRightDrawer();
 
   const hasRoom = Boolean(getActiveRoom());
   composerInputEl.disabled = !hasRoom;
+  attachFileBtnEl.disabled = !hasRoom;
   sendBtnEl.disabled = !hasRoom;
 }
 
-function renderLeftSidebar(): void {
-  const roomItemsHtml =
-    state.rooms.length === 0
-      ? `<div style="padding:24px 12px;text-align:center;color:var(--text-muted);font-size:13px;">暂无圆桌群聊<br/>点击上方按钮智能组局开聊</div>`
-      : state.rooms
-          .map((room) => {
-            const isActive = room.id === state.activeRoomId;
-            const unread = state.unreadByRoom.get(room.id) ?? 0;
-            let badgeHtml = "";
-            if (room.relayStatus === "running") {
-              badgeHtml = `<span class="status-dot running">● 接力中</span>`;
-            } else if (room.relayStatus === "paused_error") {
-              badgeHtml = `<span class="status-dot error">! 异常</span>`;
-            } else if (room.relayStatus === "paused_limit") {
-              badgeHtml = `<span class="status-dot paused">⏸ 待续</span>`;
-            } else if (unread > 0) {
-              badgeHtml = `<span class="unread-pill">${unread}</span>`;
-            }
+function buildFilteredRoomItemsHtml(): string {
+  if (state.rooms.length === 0) {
+    return `<div style="padding:24px 12px;text-align:center;color:var(--text-muted);font-size:13px;">暂无圆桌群聊<br/>点击上方按钮智能组局开聊</div>`;
+  }
+  const kw = state.roomSearchQuery.trim().toLowerCase();
+  const filtered = kw
+    ? state.rooms.filter(
+        (room) =>
+          room.title.toLowerCase().includes(kw) ||
+          room.topic.toLowerCase().includes(kw) ||
+          (room.lastMessagePreview ?? "").toLowerCase().includes(kw),
+      )
+    : state.rooms;
 
-            const avatars = room.cast
-              .slice(0, 6)
-              .map((member) => `<span title="${escapeHtml(member.name)}">${escapeHtml(member.avatar)}</span>`)
-              .join("");
+  if (filtered.length === 0) {
+    return `<div style="padding:20px 12px;text-align:center;color:var(--text-muted);font-size:12.5px;">未找到匹配的群聊</div>`;
+  }
 
-            return `
-              <div class="room-card ${isActive ? "active" : ""}" data-select-room="${escapeHtml(room.id)}">
-                <div class="room-card-top">
-                  <span class="room-card-title">${escapeHtml(room.title)}</span>
-                  ${badgeHtml}
-                </div>
-                <div class="room-card-preview">${escapeHtml(room.lastMessagePreview || room.topic)}</div>
-                <div class="room-card-meta">
-                  <div class="avatar-stack">${avatars}</div>
-                  <div style="display:flex;align-items:center;gap:6px;">
-                    <span>📄 ${room.artifactCount}</span>
-                    <button class="link-btn" data-delete-room="${escapeHtml(room.id)}" title="删除群聊">删除</button>
-                  </div>
-                </div>
-              </div>
-            `;
-          })
-          .join("");
+  return filtered
+    .map((room) => {
+      const isActive = room.id === state.activeRoomId;
+      const unread = state.unreadByRoom.get(room.id) ?? 0;
+      let badgeHtml = "";
+      if (room.relayStatus === "running") {
+        badgeHtml = `<span class="status-dot running">● 接力中</span>`;
+      } else if (room.relayStatus === "paused_error") {
+        badgeHtml = `<span class="status-dot error">! 异常</span>`;
+      } else if (room.relayStatus === "paused_limit") {
+        badgeHtml = `<span class="status-dot paused">⏸ 待续</span>`;
+      } else if (unread > 0) {
+        badgeHtml = `<span class="unread-pill">${unread}</span>`;
+      }
 
-  leftSidebarEl.innerHTML = `
-    <div class="brand-bar">
-      <div class="brand-title-row">
-        <div class="brand-logo">🪑 Roundtable · 圆桌</div>
-      </div>
-      <button class="btn btn-primary" id="btn-open-new-room" style="width:100%;">＋ 新建群聊（智能组局）</button>
-    </div>
-    <div class="room-list">${roomItemsHtml}</div>
-    <div class="sidebar-footer">
-      <button class="btn btn-sm" id="btn-open-roster" style="flex:1;">🎭 角色库 (${state.roster.length})</button>
-      <button class="btn btn-sm" id="btn-open-settings" style="flex:1;">⚙️ 模型与设置</button>
-    </div>
-  `;
+      const avatars = room.cast
+        .slice(0, 6)
+        .map((member) => `<span title="${escapeHtml(member.name)}">${escapeHtml(member.avatar)}</span>`)
+        .join("");
 
-  leftSidebarEl.querySelector("#btn-open-new-room")?.addEventListener("click", openNewRoomModal);
-  leftSidebarEl.querySelector("#btn-open-roster")?.addEventListener("click", () => {
-    state.modal = { kind: "roster", editingAgent: null };
-    renderModal();
-  });
-  leftSidebarEl.querySelector("#btn-open-settings")?.addEventListener("click", () => {
-    state.modal = { kind: "settings", editingProvider: null };
-    renderModal();
-  });
+      return `
+        <div class="room-card ${isActive ? "active" : ""}" data-select-room="${escapeHtml(room.id)}">
+          <div class="room-card-top">
+            <span class="room-card-title">${escapeHtml(room.title)}</span>
+            ${badgeHtml}
+          </div>
+          <div class="room-card-preview">${escapeHtml(room.lastMessagePreview || room.topic)}</div>
+          <div class="room-card-meta">
+            <div class="avatar-stack">${avatars}</div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span>📄 ${room.artifactCount}</span>
+              <button class="link-btn" data-delete-room="${escapeHtml(room.id)}" title="删除群聊">删除</button>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
 
-  leftSidebarEl.querySelectorAll<HTMLElement>("[data-select-room]").forEach((card) => {
+function bindRoomListCardEvents(container: ParentNode): void {
+  container.querySelectorAll<HTMLElement>("[data-select-room]").forEach((card) => {
     card.addEventListener("click", (event) => {
       const target = event.target as HTMLElement;
       if (target.closest("[data-delete-room]")) {
@@ -336,7 +700,7 @@ function renderLeftSidebar(): void {
     });
   });
 
-  leftSidebarEl.querySelectorAll<HTMLElement>("[data-delete-room]").forEach((delBtn) => {
+  container.querySelectorAll<HTMLElement>("[data-delete-room]").forEach((delBtn) => {
     delBtn.addEventListener("click", async (event) => {
       event.stopPropagation();
       const roomId = delBtn.dataset.deleteRoom!;
@@ -362,6 +726,59 @@ function renderLeftSidebar(): void {
   });
 }
 
+function renderLeftSidebar(): void {
+  const showSearch = state.rooms.length >= 2 || state.roomSearchQuery.trim().length > 0;
+  const searchBarHtml = showSearch
+    ? `<input id="room-search-input" class="room-search-input" value="${escapeHtml(state.roomSearchQuery)}" placeholder="🔍 搜索群聊标题或议题…" />`
+    : "";
+
+  leftSidebarEl.innerHTML = `
+    <div class="brand-bar">
+      <div class="brand-title-row">
+        <div class="brand-logo">🪑 Roundtable · 圆桌</div>
+        <button class="btn btn-sm" id="btn-open-guide" title="查看快速入门指南与控场技巧">📖 指南</button>
+      </div>
+      <button class="btn btn-primary" id="btn-open-new-room" style="width:100%;">＋ 新建群聊（智能组局）</button>
+      ${searchBarHtml}
+    </div>
+    <div class="room-list" id="room-list-box">${buildFilteredRoomItemsHtml()}</div>
+    <div class="sidebar-footer">
+      <button class="btn btn-sm" id="btn-open-roster" style="flex:1;">🎭 角色库 (${state.roster.length})</button>
+      <button class="btn btn-sm" id="btn-open-settings" style="flex:1;">⚙️ 模型与设置</button>
+    </div>
+  `;
+
+  leftSidebarEl.querySelector("#btn-open-new-room")?.addEventListener("click", () => {
+    openNewRoomModal();
+  });
+  leftSidebarEl.querySelector("#btn-open-guide")?.addEventListener("click", () => {
+    state.modal = { kind: "guide" };
+    renderModal();
+  });
+  leftSidebarEl.querySelector("#btn-open-roster")?.addEventListener("click", () => {
+    state.modal = { kind: "roster", editingAgent: null };
+    renderModal();
+  });
+  leftSidebarEl.querySelector("#btn-open-settings")?.addEventListener("click", () => {
+    state.modal = { kind: "settings", editingProvider: null };
+    renderModal();
+  });
+
+  const roomListBox = leftSidebarEl.querySelector("#room-list-box");
+  if (roomListBox) {
+    bindRoomListCardEvents(roomListBox);
+  }
+
+  leftSidebarEl.querySelector("#room-search-input")?.addEventListener("input", (event) => {
+    state.roomSearchQuery = (event.target as HTMLInputElement).value;
+    const listContainer = leftSidebarEl.querySelector("#room-list-box");
+    if (listContainer) {
+      listContainer.innerHTML = buildFilteredRoomItemsHtml();
+      bindRoomListCardEvents(listContainer);
+    }
+  });
+}
+
 function renderRoomHeader(): void {
   const room = getActiveRoom();
   if (!room) {
@@ -374,20 +791,72 @@ function renderRoomHeader(): void {
     return;
   }
 
+  const totalTokens = state.messages.reduce(
+    (sum, msg) => sum + (msg.meta?.tokenCount ?? 0),
+    0,
+  );
+  const tokenSummaryBadge =
+    totalTokens > 0
+      ? `<span class="msg-badge" title="当前群聊累计输出估算 Token">∑ ~${totalTokens >= 1000 ? `${(totalTokens / 1000).toFixed(1)}k` : totalTokens} tok</span>`
+      : "";
+
   roomHeaderEl.innerHTML = `
     <div class="room-header-info">
       <div class="room-header-title">
         <span>${escapeHtml(room.title)}</span>
-        <span class="msg-badge" title="单轮最大连续自动发言上限">单轮上限 ${room.maxRelayTurns} 条</span>
+        <select id="room-mode-select" class="mode-select" title="切换群聊讨论与控场协议">
+          <option value="free" ${room.discussionMode === "free" ? "selected" : ""}>💬 自由交锋</option>
+          <option value="council" ${room.discussionMode === "council" ? "selected" : ""}>🏛️ 议会盲答</option>
+          <option value="debate" ${room.discussionMode === "debate" ? "selected" : ""}>⚔️ 红蓝辩论</option>
+          <option value="round_robin" ${room.discussionMode === "round_robin" ? "selected" : ""}>🔄 全员轮询</option>
+        </select>
+        <span class="msg-badge" id="badge-edit-room" style="cursor:pointer;" title="点击调整单轮自动发言上限或群聊议题">单轮上限 ${room.maxRelayTurns} 条 ✎</span>
+        ${tokenSummaryBadge}
+        ${!state.sseConnected ? `<span class="sse-offline-pill" title="实时流断开，正在自动重连并同步最新消息">⚡ 重连同步中…</span>` : ""}
       </div>
       <div class="room-header-topic" title="${escapeHtml(room.topic)}">议题：${escapeHtml(room.topic)}</div>
     </div>
     <div class="room-header-actions">
+      <button class="btn btn-sm" id="btn-edit-room" title="修改群聊标题、议题背景与接力上限">✏️ 编辑议题</button>
       <button class="btn btn-sm" id="btn-compact-summary" title="提炼早期对话为阶段摘要">📦 阶段总结</button>
       <a class="btn btn-sm" href="/api/rooms/${encodeURIComponent(room.id)}/export" target="_blank" style="text-decoration:none;">⬇️ 导出纪要</a>
       <button class="btn btn-sm" id="btn-toggle-drawer">${state.rightCollapsed ? "展开右栏 ◀" : "收起右栏 ▶"}</button>
     </div>
   `;
+
+  const openEditRoom = () => {
+    state.modal = {
+      kind: "edit_room",
+      roomId: room.id,
+      title: room.title,
+      topic: room.topic,
+      discussionMode: room.discussionMode,
+      maxRelayTurns: room.maxRelayTurns,
+    };
+    renderModal();
+  };
+  roomHeaderEl.querySelector("#btn-edit-room")?.addEventListener("click", openEditRoom);
+  roomHeaderEl.querySelector("#badge-edit-room")?.addEventListener("click", openEditRoom);
+
+  roomHeaderEl.querySelector("#room-mode-select")?.addEventListener("change", async (event) => {
+    const nextMode = (event.target as HTMLSelectElement).value as DiscussionMode;
+    try {
+      const res = await apiClient.updateRoom(room.id, { discussionMode: nextMode });
+      const idx = state.rooms.findIndex((item) => item.id === room.id);
+      if (idx >= 0) {
+        state.rooms[idx] = res.room;
+      }
+      const modeTips: Record<DiscussionMode, string> = {
+        free: "已切换至「自由交锋」：调度器仅唤醒有增量观点的角色",
+        council: "已切换至「议会盲答」：各角色先互不可见独立作答，再由主笔横向合议收敛",
+        debate: "已切换至「红蓝辩论」：强化正反假设质询与反例压力测试",
+        round_robin: "已切换至「全员轮询」：按在场阵容顺序依次表态一轮",
+      };
+      notifyToast(modeTips[nextMode]);
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : String(error), true);
+    }
+  });
 
   roomHeaderEl.querySelector("#btn-toggle-drawer")?.addEventListener("click", () => {
     state.rightCollapsed = !state.rightCollapsed;
@@ -438,7 +907,7 @@ function buildSingleMessageInnerHtml(msg: Message, isLastAgentMessage: boolean):
   const isHost = msg.senderType === "host";
   const reasoningHtml = msg.reasoning.trim()
     ? `
-      <details class="fold-drawer">
+      <details class="fold-drawer" data-fold-kind="reasoning">
         <summary>💭 内部思考链</summary>
         <div class="fold-drawer-body">${escapeHtml(msg.reasoning)}</div>
       </details>
@@ -448,7 +917,7 @@ function buildSingleMessageInnerHtml(msg: Message, isLastAgentMessage: boolean):
   const citationsHtml =
     msg.citations.length > 0
       ? `
-      <details class="fold-drawer">
+      <details class="fold-drawer" data-fold-kind="citations">
         <summary>🌐 联网查证来源 (${msg.citations.length})</summary>
         <div class="fold-drawer-body">
           ${msg.citations
@@ -484,12 +953,56 @@ function buildSingleMessageInnerHtml(msg: Message, isLastAgentMessage: boolean):
       ? `<span class="msg-badge" style="color:var(--warning);">已中断</span>`
       : "";
 
+  const phaseTag = msg.meta?.phaseTag;
+  const phaseBadgeHtml = phaseTag
+    ? `<span class="msg-badge phase-badge ${
+        phaseTag === "独立盲答"
+          ? "blind"
+          : phaseTag === "合议裁定" || phaseTag === "辩论收敛"
+            ? "synthesis"
+            : phaseTag === "正方建构"
+              ? "debate-pro"
+              : phaseTag === "反方质询"
+                ? "debate-con"
+                : "debate"
+      }">${
+        phaseTag === "独立盲答"
+          ? "🙈 独立盲答"
+          : phaseTag === "合议裁定"
+            ? "⚖️ 合议裁定"
+            : phaseTag === "辩论收敛"
+              ? "⚖️ 辩论收敛"
+              : phaseTag === "正方建构"
+                ? "🟦 正方建构"
+                : phaseTag === "反方质询"
+                  ? "🟥 反方质询"
+                  : phaseTag === "红蓝交锋"
+                    ? "⚔️ 红蓝交锋"
+                    : escapeHtml(phaseTag)
+      }</span>`
+    : "";
+
+  const telemetryBadgeHtml =
+    !isHost && (msg.meta?.latencyMs || msg.meta?.tokenCount)
+      ? `<span class="msg-badge telemetry-badge">${
+          msg.meta.latencyMs ? `⏱ ${(msg.meta.latencyMs / 1000).toFixed(1)}s` : ""
+        }${msg.meta.latencyMs && msg.meta.tokenCount ? " · " : ""}${
+          msg.meta.tokenCount ? `~${msg.meta.tokenCount} tok` : ""
+        }</span>`
+      : "";
+
   const bodyHtml = renderMarkdownHtml(
     msg.content || (msg.status === "streaming" ? "思考中…" : ""),
     castNames,
   );
 
   const actionBtns: string[] = [];
+  if (msg.status !== "streaming" && msg.content.trim().length > 0) {
+    actionBtns.push(
+      `<button class="link-btn" data-quote-msg="${escapeHtml(msg.id)}">💬 引用追问</button>`,
+      `<button class="link-btn" data-copy-msg="${escapeHtml(msg.id)}">📋 复制</button>`,
+    );
+  }
   if (isHost) {
     actionBtns.push(
       `<button class="link-btn" data-edit-msg="${escapeHtml(msg.id)}">✏️ 编辑并重发</button>`,
@@ -500,6 +1013,7 @@ function buildSingleMessageInnerHtml(msg: Message, isLastAgentMessage: boolean):
   }
   if (msg.status !== "streaming") {
     actionBtns.push(
+      `<button class="link-btn" data-fork-msg="${escapeHtml(msg.id)}" title="保留当前群聊不变，基于此节点派生平行分支探索另一路径">🌿 分支探索</button>`,
       `<button class="link-btn" data-truncate-msg="${escapeHtml(msg.id)}">⏪ 回退至此节点前</button>`,
     );
   }
@@ -511,15 +1025,17 @@ function buildSingleMessageInnerHtml(msg: Message, isLastAgentMessage: boolean):
         <div class="msg-meta">
           <span class="msg-sender">${escapeHtml(msg.senderName)}</span>
           ${msg.modelLabel ? `<span class="msg-badge">${escapeHtml(msg.modelLabel)}</span>` : ""}
+          ${phaseBadgeHtml}
           <span class="msg-badge">#${msg.seq}</span>
+          ${telemetryBadgeHtml}
           ${statusTag}
         </div>
-        ${!isHost ? reasoningHtml : ""}
-        ${!isHost ? citationsHtml : ""}
+        ${!isHost ? `<div class="msg-reasoning-slot">${reasoningHtml}</div>` : ""}
+        ${!isHost ? `<div class="msg-citations-slot">${citationsHtml}</div>` : ""}
         <div class="msg-card md-content ${msg.status === "streaming" ? "streaming-cursor" : ""}">
           ${bodyHtml}
         </div>
-        ${artifactPillsHtml}
+        <div class="msg-artifacts-slot">${artifactPillsHtml}</div>
         <div class="msg-actions">${actionBtns.join("")}</div>
       </div>
     </div>
@@ -529,6 +1045,10 @@ function buildSingleMessageInnerHtml(msg: Message, isLastAgentMessage: boolean):
 function renderTimeline(): void {
   const room = getActiveRoom();
   if (!room) {
+    const presetBtnsHtml = SCENARIO_TEMPLATES.map(
+      (tpl) =>
+        `<button class="btn btn-sm" data-empty-tpl="${escapeHtml(tpl.key)}">${escapeHtml(tpl.badge)}</button>`,
+    ).join("");
     timelineEl.innerHTML = `
       <div class="empty-state">
         <div style="font-size:44px;margin-bottom:10px;">🪑</div>
@@ -536,10 +1056,26 @@ function renderTimeline(): void {
         <p style="line-height:1.6;margin-bottom:18px;">
           输入任何复杂问题、产品构想或技术方案，系统将从角色库智能匹配互补专家并按需草拟特邀角色，在同一群聊内自由争鸣、互相 @ 点名并共同维护右侧共享文档。
         </p>
-        <button class="btn btn-primary" id="btn-empty-create">✨ 立即智能组局建群</button>
+        <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-bottom:16px;">
+          <button class="btn btn-primary" id="btn-empty-create">✨ 立即智能组局建群</button>
+          <button class="btn" id="btn-empty-guide">📖 查看 3 分钟上手指南</button>
+        </div>
+        <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">或一键套用典型协作场景：</div>
+        <div style="display:flex;gap:6px;justify-content:center;flex-wrap:wrap;">${presetBtnsHtml}</div>
       </div>
     `;
-    timelineEl.querySelector("#btn-empty-create")?.addEventListener("click", openNewRoomModal);
+    timelineEl.querySelector("#btn-empty-create")?.addEventListener("click", () => {
+      openNewRoomModal();
+    });
+    timelineEl.querySelector("#btn-empty-guide")?.addEventListener("click", () => {
+      state.modal = { kind: "guide" };
+      renderModal();
+    });
+    timelineEl.querySelectorAll<HTMLElement>("[data-empty-tpl]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        openNewRoomModal(btn.dataset.emptyTpl);
+      });
+    });
     return;
   }
 
@@ -564,6 +1100,7 @@ function renderTimeline(): void {
     timelineEl.querySelectorAll<HTMLElement>("[data-starter]").forEach((btn) => {
       btn.addEventListener("click", () => {
         composerInputEl.value = btn.dataset.starter ?? "";
+        resizeComposerInput();
         void submitHostMessage();
       });
     });
@@ -581,6 +1118,37 @@ function renderTimeline(): void {
 }
 
 function bindTimelineEvents(container: ParentNode): void {
+  container.querySelectorAll<HTMLElement>("[data-copy-msg]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const msg = state.messages.find((item) => item.id === btn.dataset.copyMsg);
+      if (!msg) {
+        return;
+      }
+      const ok = await copyTextToClipboard(msg.content);
+      notifyToast(ok ? "已复制发言内容到剪贴板" : "复制失败，请手动选中复制", !ok);
+    });
+  });
+
+  container.querySelectorAll<HTMLElement>("[data-quote-msg]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const msg = state.messages.find((item) => item.id === btn.dataset.quoteMsg);
+      if (!msg) {
+        return;
+      }
+      const flatText = msg.content.replace(/\s+/g, " ").trim();
+      const excerpt = flatText.length > 96 ? `${flatText.slice(0, 96)}…` : flatText;
+      const mentionTail = msg.senderType === "agent" ? `@${msg.senderName} ` : "";
+      const quoteBlock = `> ${msg.senderName}：${excerpt}\n\n${mentionTail}`;
+      composerInputEl.value = composerInputEl.value.trim()
+        ? `${composerInputEl.value.trimEnd()}\n\n${quoteBlock}`
+        : quoteBlock;
+      resizeComposerInput();
+      composerInputEl.focus();
+      const endPos = composerInputEl.value.length;
+      composerInputEl.setSelectionRange(endPos, endPos);
+    });
+  });
+
   container.querySelectorAll<HTMLElement>("[data-jump-artifact]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const artifactId = btn.dataset.jumpArtifact!;
@@ -609,6 +1177,24 @@ function bindTimelineEvents(container: ParentNode): void {
     });
   });
 
+  container.querySelectorAll<HTMLElement>("[data-fork-msg]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const room = getActiveRoom();
+      const msg = state.messages.find((item) => item.id === btn.dataset.forkMsg);
+      if (!room || !msg) {
+        return;
+      }
+      state.modal = {
+        kind: "fork_room",
+        roomId: room.id,
+        message: msg,
+        title: `${room.title} · 分支 #${msg.seq}`,
+        initialMessage: "",
+      };
+      renderModal();
+    });
+  });
+
   container.querySelectorAll<HTMLElement>("[data-edit-msg]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const room = getActiveRoom();
@@ -616,17 +1202,21 @@ function bindTimelineEvents(container: ParentNode): void {
       if (!room || !msg) {
         return;
       }
-      const check = await apiClient.checkRollbackImpact(room.id, msg.id);
-      state.modal = {
-        kind: "rollback_confirm",
-        roomId: room.id,
-        message: msg,
-        mode: "edit",
-        editedContent: msg.content,
-        affectedArtifacts: check.affectedArtifactCount,
-        rollbackArtifacts: true,
-      };
-      renderModal();
+      try {
+        const check = await apiClient.checkRollbackImpact(room.id, msg.id);
+        state.modal = {
+          kind: "rollback_confirm",
+          roomId: room.id,
+          message: msg,
+          mode: "edit",
+          editedContent: msg.content,
+          affectedArtifacts: check.affectedArtifactCount,
+          rollbackArtifacts: true,
+        };
+        renderModal();
+      } catch (error) {
+        notifyToast(error instanceof Error ? error.message : String(error), true);
+      }
     });
   });
 
@@ -637,28 +1227,144 @@ function bindTimelineEvents(container: ParentNode): void {
       if (!room || !msg) {
         return;
       }
-      const check = await apiClient.checkRollbackImpact(room.id, msg.id);
-      state.modal = {
-        kind: "rollback_confirm",
-        roomId: room.id,
-        message: msg,
-        mode: "truncate",
-        editedContent: "",
-        affectedArtifacts: check.affectedArtifactCount,
-        rollbackArtifacts: true,
-      };
-      renderModal();
+      try {
+        const check = await apiClient.checkRollbackImpact(room.id, msg.id);
+        state.modal = {
+          kind: "rollback_confirm",
+          roomId: room.id,
+          message: msg,
+          mode: "truncate",
+          editedContent: "",
+          affectedArtifacts: check.affectedArtifactCount,
+          rollbackArtifacts: true,
+        };
+        renderModal();
+      } catch (error) {
+        notifyToast(error instanceof Error ? error.message : String(error), true);
+      }
     });
+  });
+}
+
+function scheduleDeltaRender(messageId: string): void {
+  pendingDeltaMessageIds.add(messageId);
+  if (deltaFlushRafId !== null) {
+    return;
+  }
+  deltaFlushRafId = window.requestAnimationFrame(() => {
+    deltaFlushRafId = null;
+    const idsToFlush = Array.from(pendingDeltaMessageIds);
+    pendingDeltaMessageIds.clear();
+    for (const id of idsToFlush) {
+      const target = state.messages.find((item) => item.id === id);
+      if (target) {
+        patchSingleMessageInTimeline(target);
+      }
+    }
   });
 }
 
 function patchSingleMessageInTimeline(msg: Message): void {
   const existingNode = timelineEl.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(msg.id)}"]`);
+
+  // Fast in-place streaming update: keeps <details> fold drawers open and avoids full-node teardown
+  if (existingNode && msg.status === "streaming" && msg.senderType === "agent") {
+    const cardEl = existingNode.querySelector<HTMLElement>(".msg-card");
+    if (cardEl) {
+      cardEl.innerHTML = renderMarkdownHtml(msg.content || "思考中…", getCastNames());
+    }
+    const reasoningSlot = existingNode.querySelector<HTMLElement>(".msg-reasoning-slot");
+    if (reasoningSlot && msg.reasoning.trim()) {
+      const existingDetails = reasoningSlot.querySelector<HTMLDetailsElement>(
+        'details[data-fold-kind="reasoning"]',
+      );
+      if (existingDetails) {
+        const bodyEl = existingDetails.querySelector<HTMLElement>(".fold-drawer-body");
+        if (bodyEl) {
+          bodyEl.textContent = msg.reasoning;
+        }
+      } else {
+        reasoningSlot.innerHTML = `
+          <details class="fold-drawer" data-fold-kind="reasoning">
+            <summary>💭 内部思考链</summary>
+            <div class="fold-drawer-body">${escapeHtml(msg.reasoning)}</div>
+          </details>
+        `;
+      }
+    }
+    const citationsSlot = existingNode.querySelector<HTMLElement>(".msg-citations-slot");
+    if (citationsSlot && msg.citations.length > 0) {
+      const wasCiteOpen =
+        citationsSlot.querySelector<HTMLDetailsElement>('details[data-fold-kind="citations"]')
+          ?.open ?? false;
+      citationsSlot.innerHTML = `
+        <details class="fold-drawer" data-fold-kind="citations" ${wasCiteOpen ? "open" : ""}>
+          <summary>🌐 联网查证来源 (${msg.citations.length})</summary>
+          <div class="fold-drawer-body">
+            ${msg.citations
+              .map(
+                (cite) =>
+                  `<div>• <a href="${escapeHtml(cite.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(cite.title)}</a>${cite.query ? ` <span>(检索词: ${escapeHtml(cite.query)})</span>` : ""}</div>`,
+              )
+              .join("")}
+          </div>
+        </details>
+      `;
+    }
+    const artifactsSlot = existingNode.querySelector<HTMLElement>(".msg-artifacts-slot");
+    if (artifactsSlot && msg.artifactChanges.length > 0) {
+      artifactsSlot.innerHTML = msg.artifactChanges
+        .map((change) => {
+          const verb =
+            change.action === "created"
+              ? "创建了"
+              : change.action === "patched"
+                ? "局部修订了"
+                : "重写了";
+          return `
+            <div class="artifact-change-pill">
+              <span>📝 ${verb}共享文档 <strong>《${escapeHtml(change.artifactTitle)}》</strong> (v${change.version} · ${escapeHtml(change.summary)})</span>
+              <button class="btn btn-sm" data-jump-artifact="${escapeHtml(change.artifactId)}">打开文档</button>
+            </div>
+          `;
+        })
+        .join("");
+      bindTimelineEvents(artifactsSlot);
+    }
+    scrollToTimelineBottom(false);
+    return;
+  }
+
+  const wasReasoningOpen =
+    existingNode?.querySelector<HTMLDetailsElement>('details[data-fold-kind="reasoning"]')?.open ??
+    false;
+  const wasCitationsOpen =
+    existingNode?.querySelector<HTMLDetailsElement>('details[data-fold-kind="citations"]')?.open ??
+    false;
+
   const lastMsg = state.messages[state.messages.length - 1];
   const isLastAgent = msg.id === lastMsg?.id && msg.senderType === "agent";
   const wrapper = document.createElement("div");
   wrapper.innerHTML = buildSingleMessageInnerHtml(msg, isLastAgent);
   const nextElement = wrapper.firstElementChild as HTMLElement;
+
+  if (wasReasoningOpen) {
+    const nextReasoning = nextElement.querySelector<HTMLDetailsElement>(
+      'details[data-fold-kind="reasoning"]',
+    );
+    if (nextReasoning) {
+      nextReasoning.open = true;
+    }
+  }
+  if (wasCitationsOpen) {
+    const nextCitations = nextElement.querySelector<HTMLDetailsElement>(
+      'details[data-fold-kind="citations"]',
+    );
+    if (nextCitations) {
+      nextCitations.open = true;
+    }
+  }
+
   bindTimelineEvents(nextElement);
 
   if (existingNode) {
@@ -675,13 +1381,46 @@ function patchSingleMessageInTimeline(msg: Message): void {
 
 function renderRelayBar(): void {
   const room = getActiveRoom();
-  if (!room || room.relayStatus === "idle") {
+  if (!room) {
     relayBarEl.innerHTML = "";
     return;
   }
 
+  if (room.relayStatus === "idle") {
+    if (room.moderatorNote && state.messages.length > 0 && room.cast.length > 0) {
+      relayBarEl.innerHTML = `
+        <div class="relay-bar idle-note">
+          <span>🧭 <strong>本轮控场小结：</strong>${escapeHtml(room.moderatorNote)}</span>
+          <button class="btn btn-sm" id="btn-idle-continue">▶️ 继续深挖一轮</button>
+        </div>
+      `;
+      relayBarEl.querySelector("#btn-idle-continue")?.addEventListener("click", async () => {
+        try {
+          await apiClient.continueRelay(room.id);
+        } catch (error) {
+          notifyToast(error instanceof Error ? error.message : String(error), true);
+        }
+      });
+    } else {
+      relayBarEl.innerHTML = "";
+    }
+    return;
+  }
+
   if (room.relayStatus === "running") {
+    const streamingMsgs = state.messages.filter(
+      (msg) => msg.status === "streaming" && msg.senderType === "agent",
+    );
     const speaker = room.cast.find((member) => member.id === room.activeSpeakerId);
+    const speakerStatusHtml =
+      streamingMsgs.length > 1
+        ? `<strong>${streamingMsgs
+            .map((msg) => `${escapeHtml(msg.senderAvatar)} ${escapeHtml(msg.senderName)}`)
+            .join("、")}</strong> 正在并发独立作答`
+        : speaker
+          ? `<strong>${escapeHtml(speaker.avatar)} ${escapeHtml(speaker.name)}</strong> 正在发言`
+          : "调度器正在评估下一位发言者…";
+
     const queueNames = room.queuedSpeakerIds
       .map((queuedId) => room.cast.find((member) => member.id === queuedId)?.name)
       .filter(Boolean)
@@ -689,20 +1428,28 @@ function renderRelayBar(): void {
     const interruptHint = room.pendingHostInterrupt
       ? ` · <strong>群主新消息已就绪，当前句收尾后立即接管</strong>`
       : "";
+    const moderatorReasonHtml = room.moderatorNote
+      ? `<div style="font-size:12px;opacity:0.88;margin-top:2px;">🧭 ${escapeHtml(room.moderatorNote)}</div>`
+      : "";
 
     relayBarEl.innerHTML = `
       <div class="relay-bar running">
         <div>
-          <span>🎙️ ${speaker ? `<strong>${escapeHtml(speaker.avatar)} ${escapeHtml(speaker.name)}</strong> 正在发言` : "调度器正在评估下一位发言者…"}</span>
+          <span>🎙️ ${speakerStatusHtml}</span>
           ${queueNames ? `<span style="margin-left:10px;opacity:0.85;">待接力：${escapeHtml(queueNames)}</span>` : ""}
-          <span style="margin-left:10px;opacity:0.75;">(本轮第 ${room.relayTurnCount + 1}/${room.maxRelayTurns} 棒)</span>
+          <span style="margin-left:10px;opacity:0.75;">(本轮第 ${Math.min(room.maxRelayTurns, room.relayTurnCount + Math.max(1, streamingMsgs.length))}/${room.maxRelayTurns} 棒)</span>
           ${interruptHint}
+          ${moderatorReasonHtml}
         </div>
         <button class="btn btn-sm btn-danger" id="btn-hard-stop">⏹ 立即停止</button>
       </div>
     `;
     relayBarEl.querySelector("#btn-hard-stop")?.addEventListener("click", async () => {
-      await apiClient.stopRelay(room.id);
+      try {
+        await apiClient.stopRelay(room.id);
+      } catch (error) {
+        notifyToast(error instanceof Error ? error.message : String(error), true);
+      }
     });
     return;
   }
@@ -715,7 +1462,11 @@ function renderRelayBar(): void {
       </div>
     `;
     relayBarEl.querySelector("#btn-continue-relay")?.addEventListener("click", async () => {
-      await apiClient.continueRelay(room.id);
+      try {
+        await apiClient.continueRelay(room.id);
+      } catch (error) {
+        notifyToast(error instanceof Error ? error.message : String(error), true);
+      }
     });
     return;
   }
@@ -740,7 +1491,12 @@ function renderRelayBar(): void {
               )
               .join("")}
           </select>
-          <input id="swap-model-input" value="${escapeHtml(state.swapModelName || selectedProv?.models[0] || "")}" placeholder="模型名称" style="padding:4px 8px;border-radius:6px;border:1px solid #fca5a5;width:190px;" />
+          <input id="swap-model-input" list="swap-model-datalist" value="${escapeHtml(state.swapModelName || selectedProv?.models[0] || "")}" placeholder="模型名称" style="padding:4px 8px;border-radius:6px;border:1px solid #fca5a5;width:190px;" />
+          <datalist id="swap-model-datalist">
+            ${(selectedProv?.models ?? [])
+              .map((modelItem) => `<option value="${escapeHtml(modelItem)}"></option>`)
+              .join("")}
+          </datalist>
           <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;">
             <input type="checkbox" id="swap-persist-check" ${state.swapPersist ? "checked" : ""} /> 永久绑定给该角色
           </label>
@@ -809,12 +1565,29 @@ function renderQuickMentions(): void {
     quickMentionsEl.innerHTML = "";
     return;
   }
+  const scribeInCast = room.cast.find(
+    (member) => member.title.includes("主笔") || member.id === "agent-scribe",
+  );
+  const redTeamInCast = room.cast.find((member) =>
+    /红队|挑刺|风控/.test(member.title),
+  );
+  const docChips = state.artifacts.map(
+    (doc) =>
+      `<button class="quick-chip doc-ref-chip" data-insert-text="《${escapeHtml(doc.title)}》" title="在输入框插入该共享文档引用">📄 《${escapeHtml(doc.title)}》</button>`,
+  );
+  const directiveChips = [
+    `<button class="quick-chip directive-chip" data-directive="converge" title="填入结构化收敛写文档指令">⚡ 收敛写文档</button>`,
+    `<button class="quick-chip directive-chip" data-directive="redteam" title="填入红队极限边界压力测试指令">🔥 极限挑刺</button>`,
+    `<button class="quick-chip directive-chip" data-directive="matrix" title="填入多方案权衡决策矩阵指令">⚖️ 决策矩阵</button>`,
+  ];
   const chips = [
     `<button class="quick-chip" data-insert-mention="全体">📣 @全体</button>`,
     ...room.cast.map(
       (member) =>
         `<button class="quick-chip" data-insert-mention="${escapeHtml(member.name)}">${escapeHtml(member.avatar)} @${escapeHtml(member.name)}</button>`,
     ),
+    ...docChips,
+    ...directiveChips,
   ];
   quickMentionsEl.innerHTML = chips.join("");
   quickMentionsEl.querySelectorAll<HTMLElement>("[data-insert-mention]").forEach((chip) => {
@@ -822,6 +1595,31 @@ function renderQuickMentions(): void {
       const targetName = chip.dataset.insertMention!;
       const prefix = composerInputEl.value.endsWith(" ") || composerInputEl.value.length === 0 ? "" : " ";
       composerInputEl.value += `${prefix}@${targetName} `;
+      resizeComposerInput();
+      composerInputEl.focus();
+    });
+  });
+  quickMentionsEl.querySelectorAll<HTMLElement>("[data-insert-text]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      composerInputEl.value += chip.dataset.insertText!;
+      resizeComposerInput();
+      composerInputEl.focus();
+    });
+  });
+  quickMentionsEl.querySelectorAll<HTMLElement>("[data-directive]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const kind = chip.dataset.directive;
+      if (kind === "converge") {
+        const prefix = scribeInCast ? `@${scribeInCast.name} ` : "";
+        composerInputEl.value = `${prefix}请提炼目前达成的一致共识、尚未解决的核心分歧以及下一步行动清单，创建或更新到右侧共享文档。`;
+      } else if (kind === "redteam") {
+        const prefix = redTeamInCast ? `@${redTeamInCast.name} ` : "";
+        composerInputEl.value = `${prefix}请跳出当前乐观假设，专门指出这套方案最可能被打穿的 3 个极端边界场景、安全死角与失败降级防线。`;
+      } else if (kind === "matrix") {
+        const prefix = scribeInCast ? `@${scribeInCast.name} ` : "";
+        composerInputEl.value = `${prefix}请将当前讨论中的备选路径整理为多维权衡决策矩阵（核心收益、实现代价、潜在风险、推荐度），供我最终拍板。`;
+      }
+      resizeComposerInput();
       composerInputEl.focus();
     });
   });
@@ -900,10 +1698,12 @@ function applyMentionSelection(insertName: string): void {
   const nextCaret = before.length + inserted.length;
   composerInputEl.setSelectionRange(nextCaret, nextCaret);
   closeMentionMenu();
+  resizeComposerInput();
   composerInputEl.focus();
 }
 
 function handleComposerInput(): void {
+  resizeComposerInput();
   const val = composerInputEl.value;
   const caret = composerInputEl.selectionStart ?? val.length;
   const beforeCaret = val.slice(0, caret);
@@ -960,16 +1760,38 @@ function handleComposerKeydown(event: KeyboardEvent): void {
 
 async function submitHostMessage(): Promise<void> {
   const room = getActiveRoom();
-  const text = composerInputEl.value.trim();
-  if (!room || !text) {
+  const rawText = composerInputEl.value.trim();
+  const pendingAttachments = [...state.composerAttachments];
+  if (!room || (!rawText && pendingAttachments.length === 0)) {
     return;
   }
+
+  let composedContent = rawText;
+  if (pendingAttachments.length > 0) {
+    const attachmentBlocks = pendingAttachments
+      .map((att) => {
+        const truncNote = att.truncated
+          ? `（原文共 ${att.originalLength} 字，已截取前 ${att.content.length} 字）`
+          : "";
+        return `#### 📎 附件：《${att.name}》${truncNote}\n\`\`\`${att.lang}\n${att.content}\n\`\`\``;
+      })
+      .join("\n\n");
+    const leadText = rawText || "请结合以下附加文件内容进行分析与讨论：";
+    composedContent = `${leadText}\n\n${attachmentBlocks}`;
+  }
+
   composerInputEl.value = "";
+  state.composerAttachments = [];
+  renderComposerAttachments();
+  resizeComposerInput();
   closeMentionMenu();
   try {
-    await apiClient.postMessage(room.id, text);
+    await apiClient.postMessage(room.id, composedContent);
   } catch (error) {
-    composerInputEl.value = text;
+    composerInputEl.value = rawText;
+    state.composerAttachments = pendingAttachments;
+    renderComposerAttachments();
+    resizeComposerInput();
     notifyToast(error instanceof Error ? error.message : String(error), true);
   }
 }
@@ -1029,6 +1851,10 @@ function renderRightDrawer(): void {
           )
           .join("")}
         <button class="btn btn-sm" id="btn-create-doc">＋ 新建文档</button>
+        <label class="btn btn-sm" style="cursor:pointer;" title="上传本地 Markdown 或纯文本文件作为共享文档">
+          ⬆️ 导入 .md
+          <input type="file" id="doc-import-file" accept=".md,.markdown,.txt" style="display:none;" />
+        </label>
       </div>
     `;
 
@@ -1037,7 +1863,7 @@ function renderRightDrawer(): void {
         <div class="drawer-body">
           ${subTabsHtml}
           <div style="margin:auto;text-align:center;color:var(--text-muted);font-size:13px;padding:30px 12px;">
-            暂无共享文档。<br/>讨论中可让角色沉淀方案，或点击上方「＋ 新建文档」直接创建。
+            暂无共享文档。<br/>讨论中可让角色沉淀方案，也可点击上方「＋ 新建文档」或「⬆️ 导入 .md」把本地草稿带入圆桌供全员审阅修订。
           </div>
         </div>
       `;
@@ -1057,7 +1883,7 @@ function renderRightDrawer(): void {
             <input id="doc-edit-title" value="${escapeHtml(state.docDraftTitle)}" />
           </div>
           <div class="field" style="flex:1;display:flex;flex-direction:column;">
-            <label>Markdown 内容（保存后自动生成文档快照并通知全体角色）</label>
+            <label>Markdown 内容（保存后自动生成文档快照并通知全体角色 · 支持 Ctrl/Cmd+S）</label>
             <textarea id="doc-edit-content" class="doc-editor">${escapeHtml(state.docDraftContent)}</textarea>
           </div>
           <div class="field">
@@ -1125,6 +1951,7 @@ function renderRightDrawer(): void {
               <button class="btn btn-sm ${state.docMode === "history" ? "btn-primary" : ""}" data-doc-mode="history">🕓 快照历史</button>
             </div>
             <div style="display:flex;gap:4px;">
+              <button class="btn btn-sm" id="btn-cite-doc" title="在消息输入框插入该共享文档引用">💬 引用讨论</button>
               <button class="btn btn-sm" id="btn-copy-doc">复制</button>
               <button class="btn btn-sm" id="btn-download-doc">.md</button>
             </div>
@@ -1230,6 +2057,32 @@ function renderRightDrawer(): void {
     renderRightDrawer();
   });
 
+  rightDrawerEl.querySelector("#doc-import-file")?.addEventListener("change", async (event) => {
+    const fileInput = event.target as HTMLInputElement;
+    const file = fileInput.files?.[0];
+    if (!file) {
+      return;
+    }
+    try {
+      const content = await file.text();
+      const cleanTitle = file.name.replace(/\.(md|markdown|txt)$/i, "").trim() || "导入共享文档";
+      const created = await apiClient.createArtifact(room.id, {
+        title: cleanTitle,
+        content: content.trim() ? content : `# ${cleanTitle}\n\n`,
+      });
+      state.activeArtifactId = created.artifact.id;
+      state.docMode = "preview";
+      syncDocEditorDraftFromActive();
+      notifyToast(`已导入共享文档《${created.artifact.title}》`);
+      renderRightDrawer();
+      renderQuickMentions();
+    } catch (error) {
+      notifyToast(error instanceof Error ? error.message : String(error), true);
+    } finally {
+      fileInput.value = "";
+    }
+  });
+
   rightDrawerEl.querySelectorAll<HTMLElement>("[data-doc-mode]").forEach((modeBtn) => {
     modeBtn.addEventListener("click", () => {
       const nextMode = modeBtn.dataset.docMode as DocMode;
@@ -1288,9 +2141,22 @@ function renderRightDrawer(): void {
   rightDrawerEl.querySelector("#btn-copy-doc")?.addEventListener("click", async () => {
     const doc = state.artifacts.find((item) => item.id === state.activeArtifactId);
     if (doc) {
-      await navigator.clipboard.writeText(doc.content);
-      notifyToast("已复制 Markdown 到剪贴板");
+      const ok = await copyTextToClipboard(doc.content);
+      notifyToast(ok ? "已复制 Markdown 到剪贴板" : "复制失败，请使用 .md 下载按钮", !ok);
     }
+  });
+
+  rightDrawerEl.querySelector("#btn-cite-doc")?.addEventListener("click", () => {
+    const doc = state.artifacts.find((item) => item.id === state.activeArtifactId);
+    if (!doc) {
+      return;
+    }
+    const refSnippet = `请结合共享文档《${doc.title}》的当前内容，`;
+    composerInputEl.value = composerInputEl.value.trim()
+      ? `${composerInputEl.value.trimEnd()} 《${doc.title}》 `
+      : refSnippet;
+    resizeComposerInput();
+    composerInputEl.focus();
   });
 
   rightDrawerEl.querySelector("#btn-download-doc")?.addEventListener("click", () => {
@@ -1383,14 +2249,31 @@ function renderRightDrawer(): void {
   });
 }
 
-function openNewRoomModal(): void {
-  const initialIds = new Set(state.roster.slice(0, 3).map((agent) => agent.id));
+function resolveRosterIdsByNames(preferredNames: string[]): Set<string> {
+  const matched = state.roster
+    .filter((agent) => preferredNames.includes(agent.name))
+    .map((agent) => agent.id);
+  if (matched.length > 0) {
+    return new Set(matched);
+  }
+  return new Set(state.roster.slice(0, 4).map((agent) => agent.id));
+}
+
+function openNewRoomModal(templateKey?: string): void {
+  const tpl =
+    typeof templateKey === "string"
+      ? SCENARIO_TEMPLATES.find((item) => item.key === templateKey)
+      : undefined;
+  const initialIds = tpl
+    ? resolveRosterIdsByNames(tpl.preferredNames)
+    : new Set(state.roster.slice(0, 3).map((agent) => agent.id));
   state.modal = {
     kind: "new_room",
-    topic: "",
-    title: "",
-    initialMessage: "",
-    maxRelayTurns: state.settings?.defaultMaxRelayTurns ?? 6,
+    topic: tpl?.topic ?? "",
+    title: tpl?.title ?? "",
+    initialMessage: tpl?.initialMessage ?? "",
+    discussionMode: tpl?.discussionMode ?? "free",
+    maxRelayTurns: tpl?.maxRelayTurns ?? state.settings?.defaultMaxRelayTurns ?? 6,
     selectedRosterIds: initialIds,
     ephemeralDrafts: [],
     recommendReasons: new Map(),
@@ -1405,6 +2288,10 @@ function buildProviderModelSelectHtml(
   prefixId: string,
 ): string {
   const enabledProviders = state.providers.filter((prov) => prov.enabled);
+  const activeProv = enabledProviders.find((prov) => prov.id === selectedProviderId);
+  const modelOptionsHtml = (activeProv?.models ?? [])
+    .map((modelItem) => `<option value="${escapeHtml(modelItem)}"></option>`)
+    .join("");
   return `
     <div class="grid-2">
       <div class="field">
@@ -1421,10 +2308,36 @@ function buildProviderModelSelectHtml(
       </div>
       <div class="field">
         <label>指定模型名（可选）</label>
-        <input id="${prefixId}-model" value="${escapeHtml(selectedModel ?? "")}" placeholder="如 gpt-4o / claude-3-7-sonnet-latest" />
+        <input id="${prefixId}-model" list="${prefixId}-model-list" value="${escapeHtml(selectedModel ?? "")}" placeholder="如 deepseek-flash / deepseek-v4-pro" />
+        <datalist id="${prefixId}-model-list">${modelOptionsHtml}</datalist>
       </div>
     </div>
   `;
+}
+
+function bindProviderModelAutoFill(container: ParentNode, prefixId: string): void {
+  const provSelect = container.querySelector<HTMLSelectElement>(`#${prefixId}-provider`);
+  const modelInput = container.querySelector<HTMLInputElement>(`#${prefixId}-model`);
+  const dataList = container.querySelector<HTMLDataListElement>(`#${prefixId}-model-list`);
+  if (!provSelect || !modelInput) {
+    return;
+  }
+  provSelect.addEventListener("change", () => {
+    const chosenProv = state.providers.find((prov) => prov.id === provSelect.value);
+    if (!chosenProv) {
+      modelInput.value = "";
+      if (dataList) {
+        dataList.innerHTML = "";
+      }
+      return;
+    }
+    modelInput.value = chosenProv.models[0] ?? "";
+    if (dataList) {
+      dataList.innerHTML = chosenProv.models
+        .map((modelItem) => `<option value="${escapeHtml(modelItem)}"></option>`)
+        .join("");
+    }
+  });
 }
 
 function renderModal(): void {
@@ -1480,6 +2393,15 @@ function renderModal(): void {
           </div>
           <div class="modal-body">
             <div class="field">
+              <label>🎯 快速套用典型场景模板（可选，点击自动预填议题、讨论协议与推荐阵容）</label>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                ${SCENARIO_TEMPLATES.map(
+                  (tpl) =>
+                    `<button type="button" class="quick-chip directive-chip" data-apply-tpl="${escapeHtml(tpl.key)}">${escapeHtml(tpl.badge)}</button>`,
+                ).join("")}
+              </div>
+            </div>
+            <div class="field">
               <label>1. 群聊议题与目标背景</label>
               <div style="display:flex;gap:8px;">
                 <textarea id="nr-topic" rows="2" style="flex:1;" placeholder="例如：我们要设计一套支持离线同步与端到端加密的个人知识库，请评估架构选型、合规风险与冷启动切入点">${escapeHtml(modal.topic)}</textarea>
@@ -1497,6 +2419,15 @@ function renderModal(): void {
                 <label>单轮自动接力发言上限</label>
                 <input id="nr-max-turns" type="number" min="1" max="30" value="${modal.maxRelayTurns}" />
               </div>
+            </div>
+            <div class="field">
+              <label>讨论与控场协议（建群后也可在顶部随时一键切换）</label>
+              <select id="nr-mode">
+                <option value="free" ${modal.discussionMode === "free" ? "selected" : ""}>💬 自由交锋（默认 · 调度器按需唤醒有实质增量的角色，随时收敛）</option>
+                <option value="council" ${modal.discussionMode === "council" ? "selected" : ""}>🏛️ 议会盲答（防从众锚定 · 各专家先互不可见独立盲答，再由主笔横向合议裁定）</option>
+                <option value="debate" ${modal.discussionMode === "debate" ? "selected" : ""}>⚔️ 红蓝辩论（对抗压力测试 · 正反角色交替质询假设漏洞，最后收敛权衡矩阵）</option>
+                <option value="round_robin" ${modal.discussionMode === "round_robin" ? "selected" : ""}>🔄 全员轮询（按在场阵容顺序每人依次表态一轮）</option>
+              </select>
             </div>
             <div class="field">
               <label>2. 确认在场阵容（已选 ${modal.selectedRosterIds.size + modal.ephemeralDrafts.length} 人，入群后仍可随时增减）</label>
@@ -1518,6 +2449,23 @@ function renderModal(): void {
 
     modalRootEl.querySelector("#modal-close")?.addEventListener("click", closeModal);
     modalRootEl.querySelector("#modal-cancel")?.addEventListener("click", closeModal);
+    modalRootEl.querySelectorAll<HTMLElement>("[data-apply-tpl]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const tpl = SCENARIO_TEMPLATES.find((item) => item.key === chip.dataset.applyTpl);
+        if (!tpl) {
+          return;
+        }
+        modal.title = tpl.title;
+        modal.topic = tpl.topic;
+        modal.discussionMode = tpl.discussionMode;
+        modal.maxRelayTurns = tpl.maxRelayTurns;
+        modal.initialMessage = tpl.initialMessage;
+        modal.selectedRosterIds = resolveRosterIdsByNames(tpl.preferredNames);
+        modal.ephemeralDrafts = [];
+        modal.recommendReasons.clear();
+        renderModal();
+      });
+    });
     modalRootEl.querySelector("#nr-topic")?.addEventListener("input", (event) => {
       modal.topic = (event.target as HTMLTextAreaElement).value;
     });
@@ -1526,6 +2474,9 @@ function renderModal(): void {
     });
     modalRootEl.querySelector("#nr-max-turns")?.addEventListener("input", (event) => {
       modal.maxRelayTurns = Number((event.target as HTMLInputElement).value) || 6;
+    });
+    modalRootEl.querySelector("#nr-mode")?.addEventListener("change", (event) => {
+      modal.discussionMode = (event.target as HTMLSelectElement).value as DiscussionMode;
     });
     modalRootEl.querySelector("#nr-initial-msg")?.addEventListener("input", (event) => {
       modal.initialMessage = (event.target as HTMLTextAreaElement).value;
@@ -1585,6 +2536,7 @@ function renderModal(): void {
       const created = await apiClient.createRoom({
         title: titleVal,
         topic: topicVal,
+        discussionMode: modal.discussionMode,
         maxRelayTurns: modal.maxRelayTurns,
         rosterAgentIds: Array.from(modal.selectedRosterIds),
         ephemeralAgents: modal.ephemeralDrafts,
@@ -1696,6 +2648,7 @@ function renderModal(): void {
       modal.editingAgent = null;
       renderModal();
     });
+    bindProviderModelAutoFill(modalRootEl, "ag");
     modalRootEl.querySelector("#btn-save-ag")?.addEventListener("click", async () => {
       const name = (modalRootEl.querySelector("#ag-name") as HTMLInputElement).value.trim();
       const title = (modalRootEl.querySelector("#ag-title") as HTMLInputElement).value.trim();
@@ -1812,8 +2765,14 @@ function renderModal(): void {
             <div class="field"><label>API Key</label><input id="pr-key" type="password" value="${escapeHtml(editingProv.apiKey ?? "")}" placeholder="输入密钥" /></div>
           </div>
           <div class="field">
-            <label>常用模型列表（逗号分隔）</label>
-            <input id="pr-models" value="${escapeHtml((editingProv.models ?? []).join(", "))}" placeholder="gpt-4o, gpt-4o-mini" />
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <label>常用模型列表（逗号分隔）</label>
+              <div style="display:flex;gap:10px;align-items:center;">
+                <button class="link-btn" type="button" id="btn-test-pr-conn">⚡ 测试连通</button>
+                <button class="link-btn" type="button" id="btn-fetch-pr-models">🔄 在线拉取可用模型</button>
+              </div>
+            </div>
+            <input id="pr-models" value="${escapeHtml((editingProv.models ?? []).join(", "))}" placeholder="deepseek-flash, deepseek-v4-pro" />
           </div>
           <label style="font-size:13px;display:inline-flex;align-items:center;gap:6px;">
             <input type="checkbox" id="pr-enabled" ${editingProv.enabled !== false ? "checked" : ""} /> 启用该供应商
@@ -1858,7 +2817,7 @@ function renderModal(): void {
                             : ""
                         }
                         ${
-                          !["openai", "anthropic", "gemini", "deepseek", "openrouter", "ollama", "demo"].includes(prov.id)
+                          !(BUILTIN_PROVIDER_IDS as readonly string[]).includes(prov.id)
                             ? `<button class="btn btn-sm" style="color:var(--danger);" data-del-prov="${escapeHtml(prov.id)}">删除</button>`
                             : ""
                         }
@@ -1887,7 +2846,15 @@ function renderModal(): void {
               </div>
               <div class="field">
                 <label>全局默认模型名</label>
-                <input id="st-def-model" value="${escapeHtml(settings.defaultModel)}" />
+                <input id="st-def-model" list="st-def-model-list" value="${escapeHtml(settings.defaultModel)}" />
+                <datalist id="st-def-model-list">
+                  ${(
+                    enabledProviders.find((prov) => prov.id === settings.defaultProviderId)?.models ??
+                    []
+                  )
+                    .map((modelItem) => `<option value="${escapeHtml(modelItem)}"></option>`)
+                    .join("")}
+                </datalist>
               </div>
             </div>
             <div class="grid-2">
@@ -1904,7 +2871,15 @@ function renderModal(): void {
               </div>
               <div class="field">
                 <label>幕后调度器轻量模型名</label>
-                <input id="st-mod-model" value="${escapeHtml(settings.moderatorModel)}" />
+                <input id="st-mod-model" list="st-mod-model-list" value="${escapeHtml(settings.moderatorModel)}" />
+                <datalist id="st-mod-model-list">
+                  ${(
+                    enabledProviders.find((prov) => prov.id === settings.moderatorProviderId)
+                      ?.models ?? []
+                  )
+                    .map((modelItem) => `<option value="${escapeHtml(modelItem)}"></option>`)
+                    .join("")}
+                </datalist>
               </div>
             </div>
 
@@ -1952,10 +2927,38 @@ function renderModal(): void {
         protocol: "openai",
         baseUrl: "https://api.openai.com/v1",
         apiKey: "",
-        models: ["gpt-4o-mini"],
+        models: ["deepseek-flash"],
         enabled: true,
       };
       renderModal();
+    });
+    modalRootEl.querySelector("#st-def-prov")?.addEventListener("change", (event) => {
+      const nextProvId = (event.target as HTMLSelectElement).value;
+      const chosen = state.providers.find((prov) => prov.id === nextProvId);
+      const modelEl = modalRootEl.querySelector<HTMLInputElement>("#st-def-model");
+      const listEl = modalRootEl.querySelector<HTMLDataListElement>("#st-def-model-list");
+      if (chosen && modelEl) {
+        modelEl.value = chosen.models[0] ?? "";
+      }
+      if (listEl) {
+        listEl.innerHTML = (chosen?.models ?? [])
+          .map((modelItem) => `<option value="${escapeHtml(modelItem)}"></option>`)
+          .join("");
+      }
+    });
+    modalRootEl.querySelector("#st-mod-prov")?.addEventListener("change", (event) => {
+      const nextProvId = (event.target as HTMLSelectElement).value;
+      const chosen = state.providers.find((prov) => prov.id === nextProvId);
+      const modelEl = modalRootEl.querySelector<HTMLInputElement>("#st-mod-model");
+      const listEl = modalRootEl.querySelector<HTMLDataListElement>("#st-mod-model-list");
+      if (chosen && modelEl) {
+        modelEl.value = chosen.models[0] ?? "";
+      }
+      if (listEl) {
+        listEl.innerHTML = (chosen?.models ?? [])
+          .map((modelItem) => `<option value="${escapeHtml(modelItem)}"></option>`)
+          .join("");
+      }
     });
     modalRootEl.querySelectorAll<HTMLElement>("[data-edit-prov]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1977,6 +2980,65 @@ function renderModal(): void {
       modal.editingProvider = null;
       renderModal();
     });
+    modalRootEl.querySelector("#btn-test-pr-conn")?.addEventListener("click", async (event) => {
+      const btn = event.currentTarget as HTMLButtonElement;
+      const protocol = (modalRootEl.querySelector("#pr-protocol") as HTMLSelectElement)
+        .value as ProviderConfig["protocol"];
+      const baseUrl = (modalRootEl.querySelector("#pr-url") as HTMLInputElement).value.trim();
+      const apiKey = (modalRootEl.querySelector("#pr-key") as HTMLInputElement).value;
+      const firstModel = (modalRootEl.querySelector("#pr-models") as HTMLInputElement).value
+        .split(/[,，]/)
+        .map((item) => item.trim())
+        .filter(Boolean)[0];
+      const prevText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "⏳ 测试中…";
+      try {
+        const res = await apiClient.testProviderConnection({
+          id: editingProv?.id,
+          protocol,
+          baseUrl,
+          apiKey,
+          model: firstModel,
+        });
+        notifyToast(`✅ 连通正常 · ${res.model} (${res.latencyMs}ms)`);
+      } catch (error) {
+        notifyToast(error instanceof Error ? error.message : String(error), true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prevText;
+      }
+    });
+    modalRootEl.querySelector("#btn-fetch-pr-models")?.addEventListener("click", async (event) => {
+      const btn = event.currentTarget as HTMLButtonElement;
+      const protocol = (modalRootEl.querySelector("#pr-protocol") as HTMLSelectElement)
+        .value as ProviderConfig["protocol"];
+      const baseUrl = (modalRootEl.querySelector("#pr-url") as HTMLInputElement).value.trim();
+      const apiKey = (modalRootEl.querySelector("#pr-key") as HTMLInputElement).value;
+      const modelsInput = modalRootEl.querySelector("#pr-models") as HTMLInputElement;
+      const prevText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "⏳ 正在拉取…";
+      try {
+        const res = await apiClient.fetchProviderModels({
+          id: editingProv?.id,
+          protocol,
+          baseUrl,
+          apiKey,
+        });
+        if (res.models.length === 0) {
+          notifyToast("接口返回模型列表为空，请手动填写", true);
+        } else {
+          modelsInput.value = res.models.join(", ");
+          notifyToast(`已从服务端拉取 ${res.models.length} 个可用模型`);
+        }
+      } catch (error) {
+        notifyToast(error instanceof Error ? error.message : String(error), true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prevText;
+      }
+    });
     modalRootEl.querySelector("#btn-save-pr")?.addEventListener("click", async () => {
       const name = (modalRootEl.querySelector("#pr-name") as HTMLInputElement).value.trim();
       const protocol = (modalRootEl.querySelector("#pr-protocol") as HTMLSelectElement)
@@ -1994,7 +3056,7 @@ function renderModal(): void {
         protocol,
         baseUrl,
         apiKey,
-        models: models.length > 0 ? models : ["gpt-4o-mini"],
+        models: models.length > 0 ? models : ["deepseek-flash"],
         enabled,
       });
       state.providers = res.providers;
@@ -2040,6 +3102,16 @@ function renderModal(): void {
               <div class="field"><label>名字</label><input id="ec-name" value="${escapeHtml(agent.name)}" /></div>
               <div class="field"><label>头衔</label><input id="ec-title" value="${escapeHtml(agent.title)}" /></div>
             </div>
+            <div class="grid-2">
+              <div class="field">
+                <label>专长关键词（逗号分隔）</label>
+                <input id="ec-strengths" value="${escapeHtml((agent.strengths ?? []).join(", "))}" />
+              </div>
+              <div class="field">
+                <label>发散温度 Temperature (0 ~ 1.5)</label>
+                <input id="ec-temp" type="number" min="0" max="1.5" step="0.1" value="${agent.temperature}" />
+              </div>
+            </div>
             <div class="field">
               <label>角色系统提示词</label>
               <textarea id="ec-prompt" rows="4">${escapeHtml(agent.systemPrompt)}</textarea>
@@ -2058,22 +3130,89 @@ function renderModal(): void {
     `;
     modalRootEl.querySelector("#modal-close")?.addEventListener("click", closeModal);
     modalRootEl.querySelector("#modal-cancel")?.addEventListener("click", closeModal);
+    bindProviderModelAutoFill(modalRootEl, "ec");
     modalRootEl.querySelector("#btn-save-cast-agent")?.addEventListener("click", async () => {
-      const res = await apiClient.updateAgent(agent.id, {
-        name: (modalRootEl.querySelector("#ec-name") as HTMLInputElement).value.trim() || agent.name,
-        title: (modalRootEl.querySelector("#ec-title") as HTMLInputElement).value.trim() || agent.title,
-        systemPrompt:
-          (modalRootEl.querySelector("#ec-prompt") as HTMLTextAreaElement).value.trim() ||
-          agent.systemPrompt,
-        providerId: (modalRootEl.querySelector("#ec-provider") as HTMLSelectElement).value || null,
-        model: (modalRootEl.querySelector("#ec-model") as HTMLInputElement).value.trim() || null,
-        allowWebSearch: (modalRootEl.querySelector("#ec-web") as HTMLInputElement).checked,
-      });
-      state.roster = res.roster;
-      if (state.activeRoomId) {
-        await selectRoom(state.activeRoomId);
+      try {
+        const rawTemp = Number((modalRootEl.querySelector("#ec-temp") as HTMLInputElement).value);
+        const temperature = Number.isFinite(rawTemp)
+          ? Math.max(0, Math.min(1.5, rawTemp))
+          : agent.temperature;
+        const strengths = (modalRootEl.querySelector("#ec-strengths") as HTMLInputElement).value
+          .split(/[,，]/)
+          .map((tag) => tag.trim())
+          .filter(Boolean);
+        const res = await apiClient.updateAgent(agent.id, {
+          name: (modalRootEl.querySelector("#ec-name") as HTMLInputElement).value.trim() || agent.name,
+          title: (modalRootEl.querySelector("#ec-title") as HTMLInputElement).value.trim() || agent.title,
+          strengths,
+          temperature,
+          systemPrompt:
+            (modalRootEl.querySelector("#ec-prompt") as HTMLTextAreaElement).value.trim() ||
+            agent.systemPrompt,
+          providerId: (modalRootEl.querySelector("#ec-provider") as HTMLSelectElement).value || null,
+          model: (modalRootEl.querySelector("#ec-model") as HTMLInputElement).value.trim() || null,
+          allowWebSearch: (modalRootEl.querySelector("#ec-web") as HTMLInputElement).checked,
+        });
+        state.roster = res.roster;
+        if (state.activeRoomId) {
+          await selectRoom(state.activeRoomId);
+        }
+        closeModal();
+      } catch (error) {
+        notifyToast(error instanceof Error ? error.message : String(error), true);
       }
-      closeModal();
+    });
+    return;
+  }
+
+  if (modal.kind === "fork_room") {
+    modalRootEl.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal-panel" style="max-width:540px;">
+          <div class="modal-header">
+            <span>🌿 从节点 #${modal.message.seq} 派生平行分支群聊</span>
+            <button class="link-btn" id="modal-close">关闭 ✕</button>
+          </div>
+          <div class="modal-body">
+            <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.5;">
+              原群聊保持完整无损；新分支群聊将完整继承截至 <strong>#${modal.message.seq}（${escapeHtml(modal.message.senderName)}）</strong> 的在场阵容、历史对话以及该时间点的共享文档快照，方便平行对比不同假设或路线。
+            </div>
+            <div class="field">
+              <label>分支群聊标题</label>
+              <input id="fk-title" value="${escapeHtml(modal.title)}" />
+            </div>
+            <div class="field">
+              <label>分支首条引导消息（可选，填写后自动在新分支发起讨论）</label>
+              <textarea id="fk-msg" rows="3" placeholder="例如：如果我们换一条技术路径，假设禁止引入外部中间件，方案该如何重构？">${escapeHtml(modal.initialMessage)}</textarea>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button class="btn" id="modal-cancel">取消</button>
+            <button class="btn btn-primary" id="btn-confirm-fork">🌿 创建并进入分支</button>
+          </div>
+        </div>
+      </div>
+    `;
+    modalRootEl.querySelector("#modal-close")?.addEventListener("click", closeModal);
+    modalRootEl.querySelector("#modal-cancel")?.addEventListener("click", closeModal);
+    modalRootEl.querySelector("#btn-confirm-fork")?.addEventListener("click", async (event) => {
+      const btn = event.currentTarget as HTMLButtonElement;
+      const titleVal = (modalRootEl.querySelector("#fk-title") as HTMLInputElement).value.trim();
+      const msgVal = (modalRootEl.querySelector("#fk-msg") as HTMLTextAreaElement).value.trim();
+      btn.disabled = true;
+      try {
+        const res = await apiClient.forkRoom(modal.roomId, {
+          upToMessageId: modal.message.id,
+          title: titleVal || undefined,
+          initialMessage: msgVal || undefined,
+        });
+        closeModal();
+        await selectRoom(res.room.id);
+        notifyToast(`已创建分支群聊「${res.room.title}」`);
+      } catch (error) {
+        btn.disabled = false;
+        notifyToast(error instanceof Error ? error.message : String(error), true);
+      }
     });
     return;
   }
@@ -2116,6 +3255,7 @@ function renderModal(): void {
     `;
     modalRootEl.querySelector("#modal-close")?.addEventListener("click", closeModal);
     modalRootEl.querySelector("#modal-cancel")?.addEventListener("click", closeModal);
+    bindProviderModelAutoFill(modalRootEl, "ep");
     modalRootEl.querySelector("#btn-confirm-ep")?.addEventListener("click", async () => {
       const name = (modalRootEl.querySelector("#ep-name") as HTMLInputElement).value.trim();
       const systemPrompt = (modalRootEl.querySelector("#ep-prompt") as HTMLTextAreaElement).value.trim();
@@ -2206,6 +3346,142 @@ function renderModal(): void {
         rollbackArtifacts,
       });
     });
+    return;
+  }
+
+  if (modal.kind === "edit_room") {
+    modalRootEl.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal-panel" style="max-width:560px;">
+          <div class="modal-header">
+            <span>✏️ 编辑群聊议题与控场参数</span>
+            <button class="link-btn" id="modal-close">关闭 ✕</button>
+          </div>
+          <div class="modal-body">
+            <div class="grid-2">
+              <div class="field">
+                <label>群聊标题</label>
+                <input id="er-title" value="${escapeHtml(modal.title)}" />
+              </div>
+              <div class="field">
+                <label>单轮自动接力发言上限（1 ~ 30 条）</label>
+                <input id="er-max-turns" type="number" min="1" max="30" value="${modal.maxRelayTurns}" />
+              </div>
+            </div>
+            <div class="field">
+              <label>讨论与控场协议</label>
+              <select id="er-mode">
+                <option value="free" ${modal.discussionMode === "free" ? "selected" : ""}>💬 自由交锋（智能调度按需唤醒）</option>
+                <option value="council" ${modal.discussionMode === "council" ? "selected" : ""}>🏛️ 议会盲答（首轮互不可见独立盲答 + 主笔合议）</option>
+                <option value="debate" ${modal.discussionMode === "debate" ? "selected" : ""}>⚔️ 红蓝辩论（正反交替质询与压力测试）</option>
+                <option value="round_robin" ${modal.discussionMode === "round_robin" ? "selected" : ""}>🔄 全员轮询（按在场阵容顺序依次表态）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>议题背景与目标（更新后将实时同步至全体在场角色的上下文）</label>
+              <textarea id="er-topic" rows="4">${escapeHtml(modal.topic)}</textarea>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button class="btn" id="modal-cancel">取消</button>
+            <button class="btn btn-primary" id="btn-save-edit-room">保存修改</button>
+          </div>
+        </div>
+      </div>
+    `;
+    modalRootEl.querySelector("#modal-close")?.addEventListener("click", closeModal);
+    modalRootEl.querySelector("#modal-cancel")?.addEventListener("click", closeModal);
+    modalRootEl.querySelector("#btn-save-edit-room")?.addEventListener("click", async () => {
+      const nextTitle = (modalRootEl.querySelector("#er-title") as HTMLInputElement).value.trim();
+      const nextTopic = (modalRootEl.querySelector("#er-topic") as HTMLTextAreaElement).value.trim();
+      const nextMode = (modalRootEl.querySelector("#er-mode") as HTMLSelectElement)
+        .value as DiscussionMode;
+      const nextMaxTurns =
+        Number((modalRootEl.querySelector("#er-max-turns") as HTMLInputElement).value) || 6;
+      if (!nextTitle || !nextTopic) {
+        notifyToast("群聊标题与议题不能为空", true);
+        return;
+      }
+      try {
+        const res = await apiClient.updateRoom(modal.roomId, {
+          title: nextTitle,
+          topic: nextTopic,
+          discussionMode: nextMode,
+          maxRelayTurns: nextMaxTurns,
+        });
+        const idx = state.rooms.findIndex((item) => item.id === modal.roomId);
+        if (idx >= 0) {
+          state.rooms[idx] = res.room;
+        }
+        closeModal();
+        renderRoomStage();
+        notifyToast("群聊议题与控场参数已更新");
+      } catch (error) {
+        notifyToast(error instanceof Error ? error.message : String(error), true);
+      }
+    });
+    return;
+  }
+
+  if (modal.kind === "guide") {
+    modalRootEl.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal-panel" style="max-width:740px;">
+          <div class="modal-header">
+            <span>📖 Roundtable 圆桌快速上手与控场指南</span>
+            <button class="link-btn" id="modal-close">关闭 ✕</button>
+          </div>
+          <div class="modal-body md-content" style="gap:12px;">
+            <div class="guide-section">
+              <h3>🚀 1. 三步开启多智能体协作</h3>
+              <ul>
+                <li><strong>零配置即刻体验</strong>：默认启用「内置离线演练引擎」，无需填写任何密钥即可直接点击<strong>新建群聊</strong>套用场景模板体验全链路。</li>
+                <li><strong>接入真实大模型</strong>：点击左下角 <code>⚙️ 模型与设置</code>，任选 OpenAI / Claude / Gemini / DeepSeek / 百炼 Qwen / Kimi / 智谱 / 硅基流动 / Ollama 填入 API Key，支持 <code>🔄 在线拉取可用模型</code> 与 <code>⚡ 测试连通</code>。</li>
+                <li><strong>黄金异构混搭配方</strong>：将「全局默认模型」设为强推理主力模型（如 <code>deepseek-v4-pro</code> / <code>gpt-6.2-sol</code> / <code>claude-sonnet-5-5</code>），将「幕后调度器模型」设为高速轻量模型（如 <code>deepseek-flash</code> / <code>gpt-6-luna</code>），兼顾深度与低延迟。</li>
+              </ul>
+            </div>
+            <div class="guide-section">
+              <h3>🧭 2. 四种讨论与控场协议怎么选？（支持中途一键切换）</h3>
+              <div class="md-table-wrap">
+                <table class="md-table">
+                  <thead>
+                    <tr><th>模式</th><th>核心机制</th><th>最适用场景</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr><td><strong>💬 自由交锋</strong></td><td>支持 <code>@点名</code>（防双人乒乓死循环）；无点名时由调度器结合阶段摘要与文档状态按需唤醒</td><td>日常方案打磨、开放式追问、渐进式写文档</td></tr>
+                    <tr><td><strong>🏛️ 议会盲答</strong></td><td>首轮全员在<strong>互不可见隔离态下并发</strong>独立盲答（防从众且提速），随后主笔横向合议裁定</td><td>重大技术选型、架构评审，消除顺从与锚定偏见</td></tr>
+                    <tr><td><strong>⚔️ 红蓝辩论</strong></td><td>显式分配 <code>🟦 正方建构</code> 与 <code>🟥 反方质询</code> 多轮交替抗辩，末棒主笔 <code>⚖️ 辩论收敛</code></td><td>MVP 假设验证、安全与极端边界压力测试</td></tr>
+                    <tr><td><strong>🔄 全员轮询</strong></td><td>零额外调度开销，按在场阵容顺序每人依次发言一轮</td><td>快速头脑风暴、全员逐一亮明核心原则</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div class="guide-section">
+              <h3>🎛️ 3. 高效控场、代码附件、平行分支与共享文档技巧</h3>
+              <ul>
+                <li><strong>定向点名与代码/日志附件</strong>：输入 <code>@</code> 唤起成员菜单（兼容中文连写与 <code>@全体</code>）；点击输入框左侧 <code>📎 附件</code> 或直接拖拽本地源码、日志、配置文件进输入框即可供全体角色审阅。</li>
+                <li><strong>引用追问与无损平行分支</strong>：悬停任意历史消息可点击 <code>💬 引用追问</code> 定向深挖，或点击 <code>🌿 分支探索</code> 在原群聊毫发无损的前提下连同当时的文档快照派生新分支群聊。</li>
+                <li><strong>柔和插话 vs 强停</strong>：发言接力途中直接发送新消息，当前角色自然说完本句后会自动清空旧队列围绕你的新指令重排；点击 <code>⏹ 立即停止</code> 则瞬间中断生成。</li>
+                <li><strong>共享文档双模协同与 Token 治理</strong>：右侧支持 <code>⬆️ 导入 .md</code> 上传本地草稿供全员精确打补丁（<code>Ctrl/Cmd + S</code> 快存），回退消息支持<strong>同步回滚文档快照</strong>；长对话达条数或 10k Token 阈值会自动提炼阶段摘要。</li>
+                <li><strong>单点故障自愈与断线重同步</strong>：单个模型超时或限流会自动暂停，可一键 <code>🔄 重试</code>、<code>🔀 临时换模重试</code> 或 <code>⏭️ 跳过该角色继续</code>；网络波动恢复后 SSE 会自动同步最新状态。</li>
+              </ul>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button class="btn" id="btn-guide-settings">⚙️ 配置模型密钥</button>
+            <button class="btn btn-primary" id="btn-guide-create">✨ 去新建圆桌群聊</button>
+          </div>
+        </div>
+      </div>
+    `;
+    modalRootEl.querySelector("#modal-close")?.addEventListener("click", closeModal);
+    modalRootEl.querySelector("#btn-guide-settings")?.addEventListener("click", () => {
+      state.modal = { kind: "settings", editingProvider: null };
+      renderModal();
+    });
+    modalRootEl.querySelector("#btn-guide-create")?.addEventListener("click", () => {
+      openNewRoomModal();
+    });
   }
 }
 
@@ -2215,7 +3491,38 @@ function closeModal(): void {
 }
 
 function connectEventStream(): void {
+  let hasConnectedOnce = false;
   const source = new EventSource("/api/events");
+
+  source.onopen = async () => {
+    const wasOffline = !state.sseConnected;
+    state.sseConnected = true;
+    if (hasConnectedOnce || wasOffline) {
+      try {
+        const fresh = await apiClient.bootstrap();
+        state.settings = fresh.settings;
+        state.providers = fresh.providers;
+        state.roster = fresh.roster;
+        state.rooms = fresh.rooms;
+        if (state.activeRoomId && state.rooms.some((item) => item.id === state.activeRoomId)) {
+          await selectRoom(state.activeRoomId);
+        } else {
+          renderRoomStage();
+        }
+      } catch {
+        renderRoomHeader();
+      }
+    }
+    hasConnectedOnce = true;
+  };
+
+  source.onerror = () => {
+    if (state.sseConnected) {
+      state.sseConnected = false;
+      renderRoomHeader();
+    }
+  };
+
   source.onmessage = (rawEvent) => {
     try {
       const event = JSON.parse(rawEvent.data) as ServerEvent;
@@ -2255,6 +3562,7 @@ function handleServerEvent(event: ServerEvent): void {
     if (!state.messages.some((msg) => msg.id === event.message.id)) {
       state.messages.push(event.message);
       patchSingleMessageInTimeline(event.message);
+      renderRelayBar();
     }
     return;
   }
@@ -2279,7 +3587,7 @@ function handleServerEvent(event: ServerEvent): void {
     if (event.artifactChange) {
       target.artifactChanges.push(event.artifactChange);
     }
-    patchSingleMessageInTimeline(target);
+    scheduleDeltaRender(target.id);
     return;
   }
 
@@ -2287,6 +3595,7 @@ function handleServerEvent(event: ServerEvent): void {
     if (event.roomId !== state.activeRoomId) {
       return;
     }
+    pendingDeltaMessageIds.delete(event.message.id);
     const idx = state.messages.findIndex((msg) => msg.id === event.message.id);
     if (idx >= 0) {
       state.messages[idx] = event.message;
@@ -2294,6 +3603,24 @@ function handleServerEvent(event: ServerEvent): void {
       state.messages.push(event.message);
     }
     patchSingleMessageInTimeline(event.message);
+    renderRoomHeader();
+    renderRelayBar();
+    return;
+  }
+
+  if (event.type === "message_deleted") {
+    if (event.roomId !== state.activeRoomId) {
+      return;
+    }
+    pendingDeltaMessageIds.delete(event.messageId);
+    state.messages = state.messages.filter((msg) => msg.id !== event.messageId);
+    const existingNode = timelineEl.querySelector<HTMLElement>(
+      `[data-msg-id="${CSS.escape(event.messageId)}"]`,
+    );
+    if (existingNode) {
+      existingNode.remove();
+    }
+    renderRelayBar();
     return;
   }
 
@@ -2325,6 +3652,7 @@ function handleServerEvent(event: ServerEvent): void {
       }
       renderRightDrawer();
     }
+    renderQuickMentions();
     return;
   }
 
@@ -2341,6 +3669,7 @@ function handleServerEvent(event: ServerEvent): void {
     }
     syncDocEditorDraftFromActive();
     renderRightDrawer();
+    renderQuickMentions();
     return;
   }
 

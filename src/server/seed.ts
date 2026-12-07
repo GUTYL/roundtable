@@ -5,6 +5,11 @@ export function buildInitialProviders(env: Record<string, string | undefined>): 
   const anthropicKey = env.ANTHROPIC_API_KEY ?? "";
   const geminiKey = env.GEMINI_API_KEY ?? env.GOOGLE_API_KEY ?? "";
   const deepseekKey = env.DEEPSEEK_API_KEY ?? "";
+  const dashscopeKey = env.DASHSCOPE_API_KEY ?? "";
+  const moonshotKey = env.MOONSHOT_API_KEY ?? "";
+  const zhipuKey = env.ZHIPU_API_KEY ?? "";
+  const siliconflowKey = env.SILICONFLOW_API_KEY ?? "";
+  const xaiKey = env.XAI_API_KEY ?? "";
   const openrouterKey = env.OPENROUTER_API_KEY ?? "";
 
   return [
@@ -15,7 +20,7 @@ export function buildInitialProviders(env: Record<string, string | undefined>): 
       baseUrl: env.OPENAI_BASE_URL ?? "https://api.openai.com/v1",
       apiKey: openaiKey,
       fromEnv: Boolean(openaiKey),
-      models: ["gpt-4o", "gpt-4o-mini", "o3-mini"],
+      models: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"],
       enabled: Boolean(openaiKey),
     },
     {
@@ -25,7 +30,7 @@ export function buildInitialProviders(env: Record<string, string | undefined>): 
       baseUrl: env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com",
       apiKey: anthropicKey,
       fromEnv: Boolean(anthropicKey),
-      models: ["claude-3-7-sonnet-latest", "claude-3-5-haiku-latest"],
+      models: ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"],
       enabled: Boolean(anthropicKey),
     },
     {
@@ -35,7 +40,7 @@ export function buildInitialProviders(env: Record<string, string | undefined>): 
       baseUrl: env.GEMINI_BASE_URL ?? "https://generativelanguage.googleapis.com/v1beta",
       apiKey: geminiKey,
       fromEnv: Boolean(geminiKey),
-      models: ["gemini-2.5-pro", "gemini-2.5-flash"],
+      models: ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-3.8-flash"],
       enabled: Boolean(geminiKey),
     },
     {
@@ -45,8 +50,63 @@ export function buildInitialProviders(env: Record<string, string | undefined>): 
       baseUrl: env.DEEPSEEK_BASE_URL ?? "https://api.deepseek.com/v1",
       apiKey: deepseekKey,
       fromEnv: Boolean(deepseekKey),
-      models: ["deepseek-chat", "deepseek-reasoner"],
+      models: ["deepseek-flash", "deepseek-v4-pro"],
       enabled: Boolean(deepseekKey),
+    },
+    {
+      id: "qwen",
+      name: "Alibaba Qwen (百炼)",
+      protocol: "openai",
+      baseUrl: env.DASHSCOPE_BASE_URL ?? "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      apiKey: dashscopeKey,
+      fromEnv: Boolean(dashscopeKey),
+      models: ["qwen4-max", "qwen3.8-max", "qwen3.7-flash", "qwen3.5-flash"],
+      enabled: Boolean(dashscopeKey),
+    },
+    {
+      id: "kimi",
+      name: "Moonshot Kimi",
+      protocol: "openai",
+      baseUrl: env.MOONSHOT_BASE_URL ?? "https://api.moonshot.cn/v1",
+      apiKey: moonshotKey,
+      fromEnv: Boolean(moonshotKey),
+      models: ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"],
+      enabled: Boolean(moonshotKey),
+    },
+    {
+      id: "zhipu",
+      name: "Zhipu GLM (智谱)",
+      protocol: "openai",
+      baseUrl: env.ZHIPU_BASE_URL ?? "https://open.bigmodel.cn/api/paas/v4",
+      apiKey: zhipuKey,
+      fromEnv: Boolean(zhipuKey),
+      models: ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"],
+      enabled: Boolean(zhipuKey),
+    },
+    {
+      id: "siliconflow",
+      name: "SiliconFlow (硅基流动)",
+      protocol: "openai",
+      baseUrl: env.SILICONFLOW_BASE_URL ?? "https://api.siliconflow.cn/v1",
+      apiKey: siliconflowKey,
+      fromEnv: Boolean(siliconflowKey),
+      models: [
+        "deepseek-ai/DeepSeek-V4-Pro",
+        "deepseek-ai/DeepSeek-Flash",
+        "Qwen/Qwen4-Max",
+        "THUDM/GLM-5.4",
+      ],
+      enabled: Boolean(siliconflowKey),
+    },
+    {
+      id: "xai",
+      name: "xAI Grok",
+      protocol: "openai",
+      baseUrl: env.XAI_BASE_URL ?? "https://api.x.ai/v1",
+      apiKey: xaiKey,
+      fromEnv: Boolean(xaiKey),
+      models: ["grok-4.7", "grok-4.3", "grok-4.20-reasoning"],
+      enabled: Boolean(xaiKey),
     },
     {
       id: "openrouter",
@@ -55,7 +115,14 @@ export function buildInitialProviders(env: Record<string, string | undefined>): 
       baseUrl: "https://openrouter.ai/api/v1",
       apiKey: openrouterKey,
       fromEnv: Boolean(openrouterKey),
-      models: ["anthropic/claude-3.7-sonnet", "openai/gpt-4o-mini", "google/gemini-2.5-flash"],
+      models: [
+        "deepseek/deepseek-v4-pro",
+        "anthropic/claude-sonnet-5-5",
+        "openai/gpt-6.2-sol",
+        "google/gemini-4-neon",
+        "x-ai/grok-4.7",
+        "qwen/qwen4-max",
+      ],
       enabled: Boolean(openrouterKey),
     },
     {
@@ -65,7 +132,14 @@ export function buildInitialProviders(env: Record<string, string | undefined>): 
       baseUrl: env.OLLAMA_BASE_URL ?? "http://127.0.0.1:11434/v1",
       apiKey: "ollama",
       fromEnv: Boolean(env.OLLAMA_BASE_URL),
-      models: ["qwen2.5:14b", "llama3.2:latest"],
+      models: [
+        "qwen3.8:27b",
+        "qwen3.5:9b",
+        "qwen3-coder:30b",
+        "deepseek-r1:14b",
+        "gemma4:12b",
+        "llama3.3:70b",
+      ],
       enabled: Boolean(env.OLLAMA_BASE_URL),
     },
     {
@@ -87,7 +161,19 @@ export function buildInitialSettings(providers: ProviderConfig[]): GlobalSetting
   );
   const fallbackProvider = realProvider ?? providers.find((provider) => provider.id === "demo")!;
   const primaryModel = fallbackProvider.models[0] ?? "council-simulator-v1";
-  const lightModel = fallbackProvider.models[1] ?? primaryModel;
+  const fastModelByProvider: Record<string, string> = {
+    openai: "gpt-6-luna",
+    anthropic: "claude-haiku-5-5",
+    gemini: "gemini-4-hydrogen",
+    deepseek: "deepseek-flash",
+    qwen: "qwen3.7-flash",
+    kimi: "kimi-k3.1-pro-highspeed",
+    zhipu: "GLM-5.3-Flash",
+    siliconflow: "deepseek-ai/DeepSeek-Flash",
+    xai: "grok-4.3",
+    ollama: "qwen3.5:9b",
+  };
+  const lightModel = fastModelByProvider[fallbackProvider.id] ?? primaryModel;
 
   const tavilyKey = process.env.TAVILY_API_KEY ?? "";
   const serperKey = process.env.SERPER_API_KEY ?? "";

@@ -21,16 +21,23 @@ function formatInlineMarkdown(escapedLine: string, castNames: string[]): string 
   );
   working = working.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   working = working.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+  working = working.replace(/~~([^~]+)~~/g, "<del>$1</del>");
 
-  const allNames = ["全体成员", "全体", "所有人", "all", ...castNames]
-    .filter((name) => name.trim().length > 0)
+  const cjkOrGeneralNames = ["全体成员", "全体", "所有人", ...castNames]
+    .filter((name) => name.trim().length > 0 && name.trim().toLowerCase() !== "all")
     .sort((left, right) => right.length - left.length)
     .map((name) => escapeHtml(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
 
-  if (allNames.length > 0) {
-    const mentionPattern = new RegExp(`@(${allNames.join("|")})(?![\\w\\u4e00-\\u9fa5])`, "gi");
-    working = working.replace(mentionPattern, '<span class="mention-chip">@$1</span>');
-  }
+  const mentionBranches = [
+    ...cjkOrGeneralNames.map((escaped) => `${escaped}(?![A-Za-z0-9_])`),
+    "all(?![A-Za-z0-9_\\u4e00-\\u9fa5])",
+  ];
+
+  const mentionPattern = new RegExp(
+    `(^|[^A-Za-z0-9_@])@(${mentionBranches.join("|")})`,
+    "gi",
+  );
+  working = working.replace(mentionPattern, '$1<span class="mention-chip">@$2</span>');
 
   working = working.replace(/@@INLINECODE_(\d+)@@/g, (_whole, indexText: string) => {
     const idx = Number(indexText);
@@ -40,17 +47,78 @@ function formatInlineMarkdown(escapedLine: string, castNames: string[]): string 
   return working;
 }
 
+function splitMarkdownTableCells(rawRow: string): string[] {
+  let trimmed = rawRow.trim();
+  if (trimmed.startsWith("|")) {
+    trimmed = trimmed.slice(1);
+  }
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) {
+    trimmed = trimmed.slice(0, -1);
+  }
+  return trimmed
+    .split(/(?<!\\)\|/)
+    .map((cell) => cell.replace(/\\\|/g, "|").trim());
+}
+
+function isTableSeparatorRow(rawLine: string): boolean {
+  const trimmed = rawLine.trim();
+  if (!trimmed.includes("|") || !trimmed.includes("-")) {
+    return false;
+  }
+  const cells = splitMarkdownTableCells(trimmed);
+  return cells.length >= 2 && cells.every((cell) => /^:?-{2,}:?$/.test(cell));
+}
+
+function parseTableAlignments(rawLine: string): Array<"left" | "center" | "right" | null> {
+  return splitMarkdownTableCells(rawLine).map((cell) => {
+    const startsColon = cell.startsWith(":");
+    const endsColon = cell.endsWith(":");
+    if (startsColon && endsColon) {
+      return "center";
+    }
+    if (endsColon) {
+      return "right";
+    }
+    if (startsColon) {
+      return "left";
+    }
+    return null;
+  });
+}
+
+function buildCodeBlockHtml(lang: string, codeContent: string): string {
+  const cleanCode = escapeHtml(codeContent.replace(/\n$/, ""));
+  const label = lang.trim();
+  return [
+    '<div class="code-block-wrap">',
+    '  <div class="code-block-bar">',
+    `    <span class="code-lang">${escapeHtml(label || "code")}</span>`,
+    '    <button type="button" class="link-btn code-copy-btn" data-copy-code="true">📋 复制</button>',
+    "  </div>",
+    `  <pre><code>${cleanCode}</code></pre>`,
+    "</div>",
+  ].join("");
+}
+
 export function renderMarkdownHtml(markdown: string, castNames: string[] = []): string {
   if (!markdown) {
     return "";
   }
   const normalized = markdown.replace(/\r\n/g, "\n");
   const codeBlocks: string[] = [];
-  const withPlaceholders = normalized.replace(
-    /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g,
-    (_whole, _lang: string, codeContent: string) => {
+  let withPlaceholders = normalized.replace(
+    /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g,
+    (_whole, lang: string, codeContent: string) => {
       const placeholder = `@@CODEBLOCK_${codeBlocks.length}@@`;
-      codeBlocks.push(`<pre><code>${escapeHtml(codeContent.replace(/\n$/, ""))}</code></pre>`);
+      codeBlocks.push(buildCodeBlockHtml(lang, codeContent));
+      return placeholder;
+    },
+  );
+  withPlaceholders = withPlaceholders.replace(
+    /```([a-zA-Z0-9_+-]*)\n([\s\S]*)$/,
+    (_whole, lang: string, codeContent: string) => {
+      const placeholder = `@@CODEBLOCK_${codeBlocks.length}@@`;
+      codeBlocks.push(buildCodeBlockHtml(lang, codeContent));
       return placeholder;
     },
   );
@@ -71,7 +139,8 @@ export function renderMarkdownHtml(markdown: string, castNames: string[] = []): 
     }
   };
 
-  for (const rawLine of lines) {
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+    const rawLine = lines[lineIdx]!;
     const trimmed = rawLine.trim();
     const blockMatch = trimmed.match(/^@@CODEBLOCK_(\d+)@@$/);
     if (blockMatch) {
@@ -83,6 +152,56 @@ export function renderMarkdownHtml(markdown: string, castNames: string[] = []): 
     if (trimmed === "") {
       closeLists();
       continue;
+    }
+
+    if (
+      trimmed.includes("|") &&
+      lineIdx + 1 < lines.length &&
+      isTableSeparatorRow(lines[lineIdx + 1]!)
+    ) {
+      const headerCells = splitMarkdownTableCells(rawLine);
+      const alignments = parseTableAlignments(lines[lineIdx + 1]!);
+      if (headerCells.length >= 2) {
+        closeLists();
+        const colCount = Math.max(headerCells.length, alignments.length);
+        const theadRow = Array.from({ length: colCount }, (_, colIdx) => {
+          const align = alignments[colIdx];
+          const styleAttr = align ? ` style="text-align:${align};"` : "";
+          const cellHtml = formatInlineMarkdown(escapeHtml(headerCells[colIdx] ?? ""), castNames);
+          return `<th${styleAttr}>${cellHtml}</th>`;
+        }).join("");
+
+        const bodyRowsHtml: string[] = [];
+        lineIdx += 2;
+        while (lineIdx < lines.length) {
+          const candidateLine = lines[lineIdx]!;
+          const candidateTrimmed = candidateLine.trim();
+          if (
+            !candidateTrimmed ||
+            !candidateTrimmed.includes("|") ||
+            /^@@CODEBLOCK_\d+@@$/.test(candidateTrimmed) ||
+            /^(#{1,4})\s+/.test(candidateLine) ||
+            /^---+$/.test(candidateTrimmed)
+          ) {
+            lineIdx -= 1;
+            break;
+          }
+          const rowCells = splitMarkdownTableCells(candidateLine);
+          const trInner = Array.from({ length: colCount }, (_, colIdx) => {
+            const align = alignments[colIdx];
+            const styleAttr = align ? ` style="text-align:${align};"` : "";
+            const cellHtml = formatInlineMarkdown(escapeHtml(rowCells[colIdx] ?? ""), castNames);
+            return `<td${styleAttr}>${cellHtml}</td>`;
+          }).join("");
+          bodyRowsHtml.push(`<tr>${trInner}</tr>`);
+          lineIdx += 1;
+        }
+
+        htmlParts.push(
+          `<div class="md-table-wrap"><table class="md-table"><thead><tr>${theadRow}</tr></thead><tbody>${bodyRowsHtml.join("")}</tbody></table></div>`,
+        );
+        continue;
+      }
     }
 
     const headingMatch = rawLine.match(/^(#{1,4})\s+(.+)$/);

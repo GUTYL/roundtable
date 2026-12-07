@@ -3,16 +3,26 @@ import type {
   ArtifactChangeRef,
   Message,
   ProviderConfig,
+  Room,
   RoomSummary,
   ServerEvent,
   StageSummary,
   WebCitation,
 } from "../../shared/types";
 import type { AppDatabase } from "../db";
-import { generateQuickCompletion, streamAgentTurn, type ToolDefinition } from "./llmAdapter";
+import {
+  estimateTokenCount,
+  generateQuickCompletion,
+  streamAgentTurn,
+  type ToolDefinition,
+} from "./llmAdapter";
 import { parseMentionsFromText } from "./mentions";
-import { selectNextSpeakerByModerator } from "./moderator";
-import { buildFirstPersonContext, ImpersonationStreamGuard } from "./projection";
+import { buildCouncilQueue, selectNextSpeakerByModerator } from "./moderator";
+import {
+  buildFirstPersonContext,
+  ImpersonationStreamGuard,
+  resolveTurnPhase,
+} from "./projection";
 import { executeReadWebpage, executeWebSearch } from "./webTools";
 
 type EventListener = (event: ServerEvent) => void;
@@ -63,9 +73,15 @@ export class RelayEngine {
       providers.find((item) => item.id === "demo")!;
 
     if (provider.protocol !== "demo" && !provider.apiKey.trim() && provider.id !== "ollama") {
+      const configuredReal = providers.find(
+        (item) =>
+          item.protocol !== "demo" &&
+          item.enabled &&
+          (item.apiKey.trim().length > 0 || item.id === "ollama"),
+      );
       const demoFallback = providers.find((item) => item.id === "demo");
-      if (demoFallback && !preferredProviderId) {
-        provider = demoFallback;
+      if (!preferredProviderId || preferredProviderId === settings.defaultProviderId) {
+        provider = configuredReal ?? demoFallback ?? provider;
       }
     }
 
@@ -75,6 +91,13 @@ export class RelayEngine {
         : provider.id === settings.defaultProviderId && settings.defaultModel
           ? settings.defaultModel
           : (provider.models[0] ?? "council-simulator-v1");
+
+    if (provider.protocol !== "demo" && chosenModel === "council-simulator-v1") {
+      return {
+        provider,
+        model: provider.models[0] ?? "deepseek-flash",
+      };
+    }
 
     return { provider, model: chosenModel };
   }
@@ -97,6 +120,48 @@ export class RelayEngine {
     }
     const castIdSet = new Set(cast.map((member) => member.id));
     return mentionIds.filter((agentId) => castIdSet.has(agentId) && agentId !== excludeSenderId);
+  }
+
+  private planInitialQueueForHostTurn(
+    room: Room,
+    cast: Agent[],
+    mentionIds: string[],
+    mentionAll: boolean,
+  ): { queue: string[]; moderatorNote: string | null; minTurnsNeeded: number } {
+    if (cast.length === 0) {
+      return { queue: [], moderatorNote: null, minTurnsNeeded: room.maxRelayTurns };
+    }
+    if (mentionAll || mentionIds.length > 0) {
+      const explicitQueue = this.expandMentionsToQueue(mentionIds, mentionAll, cast);
+      return {
+        queue: explicitQueue,
+        moderatorNote: mentionAll
+          ? "响应群主 @全体 点名，按在场阵容顺序依次接力"
+          : "响应群主 @点名 指定角色优先接力",
+        minTurnsNeeded: Math.max(room.maxRelayTurns, explicitQueue.length),
+      };
+    }
+    if (room.discussionMode === "council" && cast.length >= 2) {
+      const councilQueue = buildCouncilQueue(cast);
+      return {
+        queue: councilQueue,
+        moderatorNote: "议会合议模式：先由各角色互不可见独立盲答，最后交叉评议收敛",
+        minTurnsNeeded: Math.max(room.maxRelayTurns, councilQueue.length),
+      };
+    }
+    if (room.discussionMode === "round_robin") {
+      const rrQueue = cast.map((member) => member.id);
+      return {
+        queue: rrQueue,
+        moderatorNote: "全员轮询模式：按在场阵容顺序依次发言一轮",
+        minTurnsNeeded: Math.max(room.maxRelayTurns, rrQueue.length),
+      };
+    }
+    return {
+      queue: [],
+      moderatorNote: null,
+      minTurnsNeeded: room.maxRelayTurns,
+    };
   }
 
   public async postHostMessage(roomId: string, rawContent: string): Promise<Message> {
@@ -137,11 +202,13 @@ export class RelayEngine {
       return hostMessage;
     }
 
-    const initialQueue = this.expandMentionsToQueue(mentionIds, mentionAll, cast);
+    const planned = this.planInitialQueueForHostTurn(room, cast, mentionIds, mentionAll);
     const updatedSummary = this.db.updateRoomState(roomId, {
       relayStatus: cast.length > 0 ? "running" : "idle",
-      queuedSpeakerIds: initialQueue,
+      queuedSpeakerIds: planned.queue,
+      maxRelayTurns: planned.minTurnsNeeded,
       relayTurnCount: 0,
+      moderatorNote: planned.moderatorNote,
       pendingHostInterrupt: false,
       lastError: null,
       touchUpdatedAt: true,
@@ -160,17 +227,28 @@ export class RelayEngine {
       throw new Error(`未找到群聊: ${roomId}`);
     }
     const cast = this.db.getRoomCast(roomId);
-    if (!cast.some((member) => member.id === agentId)) {
+    const targetAgent = cast.find((member) => member.id === agentId);
+    if (!targetAgent) {
       throw new Error("该角色不在当前群聊阵容中");
     }
+    const isCurrentlyRunning = this.activeExecutions.has(roomId);
     const nextQueue = [...room.queuedSpeakerIds.filter((queuedId) => queuedId !== agentId), agentId];
+    const nextTurnCount = isCurrentlyRunning ? room.relayTurnCount : 0;
+    const neededMaxTurns = Math.max(room.maxRelayTurns, nextTurnCount + nextQueue.length);
+
     const updated = this.db.updateRoomState(roomId, {
       queuedSpeakerIds: nextQueue,
+      relayTurnCount: nextTurnCount,
+      maxRelayTurns: neededMaxTurns,
+      moderatorNote: isCurrentlyRunning
+        ? room.moderatorNote
+        : `响应群主手动点将：请 ${targetAgent.name} 发言`,
       relayStatus: "running",
       lastError: null,
+      touchUpdatedAt: true,
     });
     this.emit({ type: "room_updated", room: updated });
-    if (!this.activeExecutions.has(roomId)) {
+    if (!isCurrentlyRunning) {
       this.launchRoomLoop(roomId);
     }
   }
@@ -180,8 +258,22 @@ export class RelayEngine {
     if (!room) {
       throw new Error(`未找到群聊: ${roomId}`);
     }
+    const cast = this.db.getRoomCast(roomId);
+    let nextQueue = room.queuedSpeakerIds;
+    let nextMaxTurns = room.maxRelayTurns;
+    if (nextQueue.length === 0 && cast.length > 0) {
+      if (room.discussionMode === "council" && cast.length >= 2) {
+        nextQueue = buildCouncilQueue(cast);
+        nextMaxTurns = Math.max(nextMaxTurns, nextQueue.length);
+      } else if (room.discussionMode === "round_robin") {
+        nextQueue = cast.map((member) => member.id);
+        nextMaxTurns = Math.max(nextMaxTurns, nextQueue.length);
+      }
+    }
     const updated = this.db.updateRoomState(roomId, {
       relayStatus: "running",
+      queuedSpeakerIds: nextQueue,
+      maxRelayTurns: nextMaxTurns,
       relayTurnCount: 0,
       lastError: null,
     });
@@ -380,22 +472,48 @@ export class RelayEngine {
         const latestHostMessage = [...messages]
           .reverse()
           .find((message) => message.senderType === "host");
-        const freshQueue = latestHostMessage
-          ? this.expandMentionsToQueue(
+        const planned = latestHostMessage
+          ? this.planInitialQueueForHostTurn(
+              room,
+              cast,
               latestHostMessage.mentions,
               latestHostMessage.mentionAll,
-              cast,
             )
-          : [];
+          : { queue: [], moderatorNote: null, minTurnsNeeded: room.maxRelayTurns };
         const resetSummary = this.db.updateRoomState(roomId, {
           pendingHostInterrupt: false,
-          queuedSpeakerIds: freshQueue,
+          queuedSpeakerIds: planned.queue,
+          maxRelayTurns: planned.minTurnsNeeded,
           relayTurnCount: 0,
+          moderatorNote: planned.moderatorNote,
           relayStatus: "running",
           activeSpeakerId: null,
         });
         this.emit({ type: "room_updated", room: resetSummary });
         continue;
+      }
+
+      let currentQueue = room.queuedSpeakerIds.filter((agentId) =>
+        cast.some((member) => member.id === agentId),
+      );
+
+      if (
+        currentQueue.length === 0 &&
+        room.relayTurnCount > 0 &&
+        (room.discussionMode === "council" || room.discussionMode === "round_robin")
+      ) {
+        const doneSummary = this.db.updateRoomState(roomId, {
+          relayStatus: "idle",
+          activeSpeakerId: null,
+          queuedSpeakerIds: [],
+          moderatorNote:
+            room.discussionMode === "council"
+              ? "议会独立盲答与合议裁定已完成，交还话语权等待群主拍板"
+              : "全员轮询表态完毕，交还话语权给群主",
+        });
+        this.emit({ type: "room_updated", room: doneSummary });
+        await this.compactRoomHistoryIfNeeded(roomId, false);
+        return;
       }
 
       if (room.relayTurnCount >= room.maxRelayTurns) {
@@ -408,15 +526,74 @@ export class RelayEngine {
         return;
       }
 
-      let currentQueue = room.queuedSpeakerIds.filter((agentId) =>
-        cast.some((member) => member.id === agentId),
-      );
+      if (room.discussionMode === "council" && currentQueue.length >= 2) {
+        const priorMessages = this.db.listMessages(roomId);
+        const blindAgents: Agent[] = [];
+        const seenBlindIds = new Set<string>();
+        for (const candidateId of currentQueue) {
+          if (seenBlindIds.has(candidateId)) {
+            break;
+          }
+          const candidate = cast.find((member) => member.id === candidateId);
+          if (!candidate) {
+            break;
+          }
+          const phase = resolveTurnPhase({
+            room,
+            speakingAgent: candidate,
+            cast,
+            messages: priorMessages,
+          });
+          if (!phase.isBlindCouncil) {
+            break;
+          }
+          seenBlindIds.add(candidateId);
+          blindAgents.push(candidate);
+        }
+
+        if (blindAgents.length >= 2) {
+          const remainingAfterBlind = currentQueue.slice(blindAgents.length);
+          const batchOutcome = await this.executeParallelBlindCouncilBatch(
+            roomId,
+            blindAgents,
+            cast,
+            remainingAfterBlind,
+            executionState,
+          );
+          if (batchOutcome === "aborted" || batchOutcome === "paused_error") {
+            return;
+          }
+          continue;
+        }
+      }
+
       let nextAgentId: string | null = currentQueue[0] ?? null;
+      let turnNote: string | null = room.moderatorNote;
 
       if (nextAgentId) {
         currentQueue = currentQueue.slice(1);
+        const queuedTarget = cast.find((member) => member.id === nextAgentId);
+        if (queuedTarget) {
+          const phasePreview = resolveTurnPhase({
+            room,
+            speakingAgent: queuedTarget,
+            cast,
+            messages: this.db.listMessages(roomId),
+          });
+          if (phasePreview.isBlindCouncil) {
+            turnNote = `议会盲答阶段：${queuedTarget.name} 正在独立作答（已隔离同轮其他角色观点）`;
+          } else if (phasePreview.isCouncilSynthesis) {
+            turnNote = `议会合议阶段：${queuedTarget.name} 正在横向对比盲答分歧并收敛方案`;
+          } else if (room.discussionMode === "round_robin") {
+            turnNote = `轮询表态：按阵容顺序由 ${queuedTarget.name} 发言`;
+          } else {
+            turnNote = `点名队列接力：由 ${queuedTarget.name} 响应发言`;
+          }
+        }
       } else {
         const messages = this.db.listMessages(roomId);
+        const artifacts = this.db.listArtifacts(roomId);
+        const stageSummary = this.db.getLatestStageSummary(roomId);
         const moderatorConfig = this.resolveModeratorModel();
         const controller = new AbortController();
         executionState.abortController = controller;
@@ -424,6 +601,8 @@ export class RelayEngine {
           room,
           cast,
           messages,
+          artifacts,
+          stageSummary,
           relayTurnCount: room.relayTurnCount,
           provider: moderatorConfig.provider,
           model: moderatorConfig.model,
@@ -445,12 +624,14 @@ export class RelayEngine {
             relayStatus: "idle",
             activeSpeakerId: null,
             queuedSpeakerIds: [],
+            moderatorNote: decision.reason,
           });
           this.emit({ type: "room_updated", room: doneSummary });
           await this.compactRoomHistoryIfNeeded(roomId, false);
           return;
         }
         nextAgentId = decision.nextAgentId;
+        turnNote = decision.reason;
       }
 
       const speakingAgent = cast.find((member) => member.id === nextAgentId);
@@ -463,6 +644,7 @@ export class RelayEngine {
         relayStatus: "running",
         activeSpeakerId: speakingAgent.id,
         queuedSpeakerIds: currentQueue,
+        moderatorNote: turnNote,
       });
       this.emit({ type: "room_updated", room: speakingSummary });
 
@@ -531,6 +713,17 @@ export class RelayEngine {
             summary: { type: "string", description: "本次重写说明" },
           },
           required: ["artifactTitleOrId", "content"],
+        },
+      },
+      {
+        name: "read_artifact",
+        description: "读取当前群聊中指定共享文档的完整最新 Markdown 原文（当文档较长被预览截断或需核对精确上下文时使用）。",
+        parameters: {
+          type: "object",
+          properties: {
+            artifactTitleOrId: { type: "string", description: "目标共享文档的 ID 或标题" },
+          },
+          required: ["artifactTitleOrId"],
         },
       },
     ];
@@ -618,6 +811,15 @@ export class RelayEngine {
         return `已创建共享文档《${artifact.title}》(ID: ${artifact.id}, v1)`;
       }
 
+      if (toolName === "read_artifact") {
+        const identifier = String(args.artifactTitleOrId ?? "");
+        const existing = this.db.findArtifactByTitleOrId(roomId, identifier);
+        if (!existing) {
+          return `错误：未找到标题或 ID 为 "${identifier}" 的共享文档`;
+        }
+        return `### 《${existing.title}》 (ID: ${existing.id}, v${existing.currentVersion}, 最近更新: ${existing.updatedByName})\n\n${existing.content}`;
+      }
+
       if (toolName === "patch_artifact") {
         const identifier = String(args.artifactTitleOrId ?? "");
         const targetText = String(args.targetText ?? "");
@@ -627,10 +829,21 @@ export class RelayEngine {
         if (!existing) {
           return `错误：未找到标题或 ID 为 "${identifier}" 的共享文档`;
         }
-        if (!targetText || !existing.content.includes(targetText)) {
-          return `错误：在《${existing.title}》中未精确匹配到目标片段，请核对原文或改用 rewrite_artifact`;
+        const firstMatchIdx = targetText ? existing.content.indexOf(targetText) : -1;
+        if (!targetText || firstMatchIdx < 0) {
+          return `错误：在《${existing.title}》中未精确匹配到目标片段，请先调用 read_artifact 核对原文或改用 rewrite_artifact`;
         }
-        const updatedContent = existing.content.replace(targetText, replacementText);
+        const secondMatchIdx = existing.content.indexOf(
+          targetText,
+          firstMatchIdx + targetText.length,
+        );
+        if (secondMatchIdx >= 0) {
+          return `错误：目标片段在《${existing.title}》中出现了多次，存在替换歧义；请在 targetText 中附带前后相邻行以确保唯一匹配`;
+        }
+        const updatedContent =
+          existing.content.slice(0, firstMatchIdx) +
+          replacementText +
+          existing.content.slice(firstMatchIdx + targetText.length);
         const { artifact, snapshot } = this.db.updateArtifactWithSnapshot({
           artifactId: existing.id,
           content: updatedContent,
@@ -741,6 +954,303 @@ export class RelayEngine {
     return { tools, executeTool };
   }
 
+  private isExcessivePairPingPong(
+    messages: Message[],
+    currentSpeakerId: string,
+    targetId: string,
+  ): boolean {
+    let lastHostIdx = -1;
+    for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
+      if (messages[idx]!.senderType === "host") {
+        lastHostIdx = idx;
+        break;
+      }
+    }
+    const postHostAgentMsgs = messages
+      .slice(lastHostIdx + 1)
+      .filter((msg) => msg.senderType === "agent" && msg.status === "complete");
+    if (postHostAgentMsgs.length < 4) {
+      return false;
+    }
+    const lastFour = postHostAgentMsgs.slice(-4);
+    const pairSet = new Set([currentSpeakerId, targetId]);
+    return lastFour.every((msg) => pairSet.has(msg.senderId));
+  }
+
+  private async executeParallelBlindCouncilBatch(
+    roomId: string,
+    blindAgents: Agent[],
+    cast: Agent[],
+    remainingAfterBlind: string[],
+    executionState: ActiveRoomExecution,
+  ): Promise<"completed" | "aborted" | "paused_error"> {
+    const room = this.db.getRoom(roomId);
+    if (!room) {
+      return "aborted";
+    }
+
+    const priorMessages = this.db.listMessages(roomId);
+    const artifacts = this.db.listArtifacts(roomId);
+    const stageSummary = this.db.getLatestStageSummary(roomId);
+
+    const namesLabel = blindAgents.map((member) => member.name).join("、");
+    const batchRoomSummary = this.db.updateRoomState(roomId, {
+      relayStatus: "running",
+      activeSpeakerId: blindAgents[0]?.id ?? null,
+      queuedSpeakerIds: remainingAfterBlind,
+      moderatorNote: `议会盲答阶段：${namesLabel} 正在互不可见隔离态下并发独立作答…`,
+    });
+    this.emit({ type: "room_updated", room: batchRoomSummary });
+
+    const batchController = new AbortController();
+    executionState.abortController = batchController;
+
+    const preparedEntries = blindAgents.map((speakingAgent) => {
+      const transientOverride = executionState.transientModelOverrides.get(speakingAgent.id);
+      const { provider, model } = this.resolveProviderAndModel(
+        transientOverride?.providerId ?? speakingAgent.providerId,
+        transientOverride?.model ?? speakingAgent.model,
+      );
+      const modelLabel = `${provider.name} · ${model}`;
+      const projected = buildFirstPersonContext({
+        room,
+        speakingAgent,
+        cast,
+        messages: priorMessages,
+        artifacts,
+        stageSummary,
+        hasArtifactTools: false,
+        hasWebTools: speakingAgent.allowWebSearch,
+      });
+      const streamingMessage = this.db.createMessage({
+        roomId,
+        senderType: "agent",
+        senderId: speakingAgent.id,
+        senderName: speakingAgent.name,
+        senderAvatar: speakingAgent.avatar,
+        senderColor: speakingAgent.color,
+        modelLabel,
+        content: "",
+        reasoning: "",
+        meta: { phaseTag: "独立盲答" },
+        status: "streaming",
+      });
+      this.emit({ type: "message_created", roomId, message: streamingMessage });
+      return {
+        speakingAgent,
+        provider,
+        model,
+        projected,
+        streamingMessage,
+      };
+    });
+
+    interface BlindTaskResult {
+      agent: Agent;
+      status: "completed" | "aborted" | "error";
+      errorMessage?: string;
+    }
+
+    const results: BlindTaskResult[] = await Promise.all(
+      preparedEntries.map(async (entry): Promise<BlindTaskResult> => {
+        const { speakingAgent, provider, model, projected, streamingMessage } = entry;
+        const turnStartedAt = Date.now();
+        let reportedOutputTokens = 0;
+        let reasoningAcc = "";
+        const citationsAcc: WebCitation[] = [];
+
+        const otherNames = cast
+          .filter((member) => member.id !== speakingAgent.id)
+          .map((member) => member.name);
+        const guard = new ImpersonationStreamGuard(speakingAgent.name, otherNames);
+
+        const { tools, executeTool } = this.buildAgentTools(
+          roomId,
+          speakingAgent,
+          streamingMessage.id,
+          batchController.signal,
+          (citation) => {
+            citationsAcc.push(citation);
+            this.emit({
+              type: "message_delta",
+              roomId,
+              messageId: streamingMessage.id,
+              citation,
+            });
+          },
+          () => {},
+        );
+        const webOnlyTools = tools.filter(
+          (tool) => tool.name === "web_search" || tool.name === "read_webpage",
+        );
+
+        try {
+          await streamAgentTurn({
+            provider,
+            model,
+            temperature: speakingAgent.temperature,
+            systemInstruction: projected.systemInstruction,
+            turns: projected.turns,
+            tools: webOnlyTools,
+            executeTool,
+            onContentDelta: (rawDelta) => {
+              const { safeDelta, impersonationDetected } = guard.push(rawDelta);
+              if (safeDelta.length > 0) {
+                this.emit({
+                  type: "message_delta",
+                  roomId,
+                  messageId: streamingMessage.id,
+                  contentDelta: safeDelta,
+                });
+              }
+              return impersonationDetected;
+            },
+            onReasoningDelta: (reasoningDelta) => {
+              reasoningAcc += reasoningDelta;
+              this.emit({
+                type: "message_delta",
+                roomId,
+                messageId: streamingMessage.id,
+                reasoningDelta,
+              });
+            },
+            onUsageTokens: (tokens) => {
+              if (tokens > 0) {
+                reportedOutputTokens += tokens;
+              }
+            },
+            signal: batchController.signal,
+            demoContext: {
+              room,
+              speakingAgent,
+              cast,
+              messages: priorMessages,
+              artifacts,
+              phaseTag: "独立盲答",
+              isBlindCouncil: true,
+            },
+          });
+        } catch (error) {
+          if (batchController.signal.aborted || this.activeExecutions.get(roomId) !== executionState) {
+            return { agent: speakingAgent, status: "aborted" };
+          }
+          const flushedOnError = guard.flush();
+          if (!flushedOnError.finalContent) {
+            this.db.deleteMessageById(streamingMessage.id);
+            this.emit({
+              type: "message_deleted",
+              roomId,
+              messageId: streamingMessage.id,
+            });
+          } else {
+            const partialSaved = this.db.updateMessage(streamingMessage.id, {
+              content: flushedOnError.finalContent,
+              reasoning: reasoningAcc,
+              citations: citationsAcc,
+              status: "interrupted",
+            });
+            this.emit({ type: "message_completed", roomId, message: partialSaved });
+          }
+          return {
+            agent: speakingAgent,
+            status: "error",
+            errorMessage: error instanceof Error ? error.message : String(error),
+          };
+        }
+
+        const flushed = guard.flush();
+        if (flushed.safeDelta.length > 0) {
+          this.emit({
+            type: "message_delta",
+            roomId,
+            messageId: streamingMessage.id,
+            contentDelta: flushed.safeDelta,
+          });
+        }
+
+        if (batchController.signal.aborted || this.activeExecutions.get(roomId) !== executionState) {
+          const interruptedMsg = this.db.updateMessage(streamingMessage.id, {
+            content: flushed.finalContent,
+            reasoning: reasoningAcc,
+            citations: citationsAcc,
+            status: "interrupted",
+          });
+          this.emit({ type: "message_completed", roomId, message: interruptedMsg });
+          return { agent: speakingAgent, status: "aborted" };
+        }
+
+        const latencyMs = Math.max(1, Date.now() - turnStartedAt);
+        const tokenCount =
+          reportedOutputTokens > 0
+            ? reportedOutputTokens
+            : estimateTokenCount(`${flushed.finalContent}\n${reasoningAcc}`);
+        const completedMsg = this.db.updateMessage(streamingMessage.id, {
+          content: flushed.finalContent,
+          reasoning: reasoningAcc,
+          mentions: [],
+          mentionAll: false,
+          citations: citationsAcc,
+          meta: {
+            latencyMs,
+            tokenCount,
+            phaseTag: "独立盲答",
+          },
+          status: "complete",
+        });
+        this.emit({ type: "message_completed", roomId, message: completedMsg });
+        return { agent: speakingAgent, status: "completed" };
+      }),
+    );
+
+    executionState.abortController = null;
+
+    if (batchController.signal.aborted || this.activeExecutions.get(roomId) !== executionState) {
+      return "aborted";
+    }
+
+    const completedCount = results.filter((res) => res.status === "completed").length;
+    const failedResults = results.filter((res) => res.status === "error");
+
+    const refreshedRoom = this.db.getRoom(roomId);
+    if (!refreshedRoom) {
+      return "aborted";
+    }
+
+    if (failedResults.length > 0) {
+      const primaryFailed = failedResults[0]!;
+      const retryOthers = failedResults.slice(1).map((item) => item.agent.id);
+      const remainingQueue = [...retryOthers, ...remainingAfterBlind];
+      const erroredRoom = this.db.updateRoomState(roomId, {
+        relayStatus: "paused_error",
+        activeSpeakerId: null,
+        queuedSpeakerIds: remainingQueue,
+        relayTurnCount: refreshedRoom.relayTurnCount + completedCount,
+        lastError: {
+          failedAgentId: primaryFailed.agent.id,
+          failedAgentName: primaryFailed.agent.name,
+          errorMessage: primaryFailed.errorMessage ?? "盲答调用失败",
+          remainingQueueIds: remainingQueue,
+          occurredAt: new Date().toISOString(),
+        },
+      });
+      this.emit({ type: "room_updated", room: erroredRoom });
+      return "paused_error";
+    }
+
+    if (refreshedRoom.pendingHostInterrupt) {
+      return "completed";
+    }
+
+    const nextSummary = this.db.updateRoomState(roomId, {
+      activeSpeakerId: null,
+      queuedSpeakerIds: remainingAfterBlind,
+      relayTurnCount: refreshedRoom.relayTurnCount + completedCount,
+      touchUpdatedAt: true,
+    });
+    this.emit({ type: "room_updated", room: nextSummary });
+    return "completed";
+  }
+
   private async executeSingleAgentTurn(
     roomId: string,
     speakingAgent: Agent,
@@ -764,6 +1274,12 @@ export class RelayEngine {
     const priorMessages = this.db.listMessages(roomId);
     const artifacts = this.db.listArtifacts(roomId);
     const stageSummary = this.db.getLatestStageSummary(roomId);
+    const turnPhase = resolveTurnPhase({
+      room,
+      speakingAgent,
+      cast,
+      messages: priorMessages,
+    });
 
     const projected = buildFirstPersonContext({
       room,
@@ -772,9 +1288,12 @@ export class RelayEngine {
       messages: priorMessages,
       artifacts,
       stageSummary,
-      hasArtifactTools: true,
+      hasArtifactTools: !turnPhase.isBlindCouncil,
       hasWebTools: speakingAgent.allowWebSearch,
     });
+
+    const turnStartedAt = Date.now();
+    let reportedOutputTokens = 0;
 
     const streamingMessage = this.db.createMessage({
       roomId,
@@ -786,6 +1305,7 @@ export class RelayEngine {
       modelLabel,
       content: "",
       reasoning: "",
+      meta: turnPhase.phaseTag ? { phaseTag: turnPhase.phaseTag } : {},
       status: "streaming",
     });
     this.emit({ type: "message_created", roomId, message: streamingMessage });
@@ -857,6 +1377,11 @@ export class RelayEngine {
             reasoningDelta,
           });
         },
+        onUsageTokens: (tokens) => {
+          if (tokens > 0) {
+            reportedOutputTokens += tokens;
+          }
+        },
         signal: controller.signal,
         demoContext: {
           room,
@@ -864,6 +1389,8 @@ export class RelayEngine {
           cast,
           messages: priorMessages,
           artifacts,
+          phaseTag: turnPhase.phaseTag,
+          isBlindCouncil: turnPhase.isBlindCouncil,
         },
       });
     } catch (error) {
@@ -938,19 +1465,27 @@ export class RelayEngine {
     }
 
     const latestCast = this.db.getRoomCast(roomId);
-    const { mentionIds, mentionAll } = parseMentionsFromText(
-      finalContent,
-      latestCast,
-      speakingAgent.id,
-    );
+    const parsedMentions = turnPhase.isBlindCouncil
+      ? { mentionIds: [] as string[], mentionAll: false }
+      : parseMentionsFromText(finalContent, latestCast, speakingAgent.id);
+    const latencyMs = Math.max(1, Date.now() - turnStartedAt);
+    const tokenCount =
+      reportedOutputTokens > 0
+        ? reportedOutputTokens
+        : estimateTokenCount(`${finalContent}\n${reasoningAcc}`);
 
     const completedMsg = this.db.updateMessage(streamingMessage.id, {
       content: finalContent,
       reasoning: reasoningAcc,
-      mentions: mentionIds,
-      mentionAll,
+      mentions: parsedMentions.mentionIds,
+      mentionAll: parsedMentions.mentionAll,
       citations: citationsAcc,
       artifactChanges: artifactChangesAcc,
+      meta: {
+        latencyMs,
+        tokenCount,
+        ...(turnPhase.phaseTag ? { phaseTag: turnPhase.phaseTag } : {}),
+      },
       status: "complete",
     });
     this.emit({ type: "message_completed", roomId, message: completedMsg });
@@ -963,12 +1498,24 @@ export class RelayEngine {
       return "completed";
     }
 
-    const newlyMentioned = this.expandMentionsToQueue(
-      mentionIds,
-      mentionAll,
-      latestCast,
-      speakingAgent.id,
-    );
+    const rawNewlyMentioned =
+      turnPhase.isBlindCouncil || room.discussionMode === "round_robin"
+        ? []
+        : this.expandMentionsToQueue(
+            parsedMentions.mentionIds,
+            parsedMentions.mentionAll,
+            latestCast,
+            speakingAgent.id,
+          );
+    const updatedMessagesForGuard = [...priorMessages, completedMsg];
+    const newlyMentioned =
+      room.discussionMode === "free" && !parsedMentions.mentionAll
+        ? rawNewlyMentioned.filter(
+            (targetId) =>
+              !this.isExcessivePairPingPong(updatedMessagesForGuard, speakingAgent.id, targetId),
+          )
+        : rawNewlyMentioned;
+
     const mergedQueue = [...refreshedRoom.queuedSpeakerIds];
     for (const targetId of newlyMentioned) {
       if (!mergedQueue.includes(targetId)) {
@@ -998,12 +1545,19 @@ export class RelayEngine {
     const summarizedUpTo = existingSummary?.upToSeq ?? 0;
     const uncompacted = messages.filter((msg) => msg.seq > summarizedUpTo);
 
+    const uncompactedTokens = uncompacted.reduce(
+      (sum, msg) => sum + estimateTokenCount(msg.content),
+      0,
+    );
+    const hitTokenBudget = !forceManual && uncompacted.length >= 6 && uncompactedTokens >= 10000;
     const minRequired = forceManual ? 4 : settings.contextSummaryThreshold;
     const keepRecent = forceManual
       ? Math.min(4, Math.floor(messages.length / 2))
-      : settings.recentVerbatimCount;
+      : hitTokenBudget
+        ? Math.min(settings.recentVerbatimCount, Math.max(4, Math.floor(uncompacted.length / 2)))
+        : settings.recentVerbatimCount;
 
-    if (uncompacted.length < minRequired || messages.length <= keepRecent + 1) {
+    if ((!hitTokenBudget && uncompacted.length < minRequired) || messages.length <= keepRecent + 1) {
       return existingSummary;
     }
 

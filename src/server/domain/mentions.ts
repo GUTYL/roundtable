@@ -19,7 +19,8 @@ export function parseMentionsFromText(
   excludeAgentId?: string,
 ): { mentionIds: string[]; mentionAll: boolean } {
   const cleanedText = stripCodeAndQuotes(rawText);
-  const mentionAllPattern = /(?:^|[^\w@])@(?:全体成员|全体|所有人|all)(?=$|[\s,，.。!！?？:：;；)\]】])/i;
+  const mentionAllPattern =
+    /(?:^|[^A-Za-z0-9_@])@(?:(?:全体成员|全体|所有人)(?![A-Za-z0-9_])|all(?![A-Za-z0-9_\u4e00-\u9fa5]))/i;
   const mentionAll = mentionAllPattern.test(cleanedText);
 
   const candidates = [...cast].sort(
@@ -35,7 +36,7 @@ export function parseMentionsFromText(
   }
 
   const alternation = candidates.map((member) => escapeRegExp(member.name)).join("|");
-  const mentionRegex = new RegExp(`@(${alternation})(?![\\w\\u4e00-\\u9fa5])`, "gi");
+  const mentionRegex = new RegExp(`(?:^|[^A-Za-z0-9_@])@(${alternation})(?![A-Za-z0-9_])`, "gi");
 
   const orderedIds: string[] = [];
   const seenIds = new Set<string>();

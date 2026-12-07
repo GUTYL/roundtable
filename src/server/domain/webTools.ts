@@ -149,19 +149,110 @@ export async function executeWebSearch(
   }
 }
 
+export function isSafePublicHttpUrl(rawUrl: string): { ok: boolean; reason?: string; normalizedUrl?: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, reason: "URL 格式不合法" };
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, reason: `仅支持 http/https 协议，拒绝访问 ${parsed.protocol}` };
+  }
+
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!host) {
+    return { ok: false, reason: "URL 缺少有效主机名" };
+  }
+
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "0.0.0.0" ||
+    host === "::" ||
+    host === "::1" ||
+    host === "0:0:0:0:0:0:0:1" ||
+    host.startsWith("fe80:") ||
+    host.startsWith("fc") ||
+    host.startsWith("fd") ||
+    host === "metadata.google.internal"
+  ) {
+    return { ok: false, reason: "安全策略拦截：禁止访问本地回环或内网主机" };
+  }
+
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const octets = [
+      Number(ipv4Match[1]),
+      Number(ipv4Match[2]),
+      Number(ipv4Match[3]),
+      Number(ipv4Match[4]),
+    ];
+    if (octets.some((num) => num > 255)) {
+      return { ok: false, reason: "IPv4 地址不合法" };
+    }
+    const [a, b] = [octets[0]!, octets[1]!];
+    const isPrivateOrReserved =
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      a >= 224;
+    if (isPrivateOrReserved) {
+      return { ok: false, reason: "安全策略拦截：禁止访问私网、回环或云元数据 IP" };
+    }
+  }
+
+  if (host.startsWith("::ffff:")) {
+    const mappedV4 = host.slice("::ffff:".length);
+    return isSafePublicHttpUrl(`${parsed.protocol}//${mappedV4}`);
+  }
+
+  return { ok: true, normalizedUrl: parsed.toString() };
+}
+
 export async function executeReadWebpage(
   url: string,
   signal?: AbortSignal,
 ): Promise<{ title: string; url: string; content: string }> {
   const trimmedUrl = url.trim();
+  const safety = isSafePublicHttpUrl(trimmedUrl);
+  if (!safety.ok || !safety.normalizedUrl) {
+    return {
+      title: trimmedUrl || "非法链接",
+      url: trimmedUrl,
+      content: `网页读取已拦截: ${safety.reason ?? "不安全的 URL"}`,
+    };
+  }
+
+  const timeoutSignal = AbortSignal.timeout(12000);
+  const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+
   try {
-    const response = await fetch(trimmedUrl, {
+    const response = await fetch(safety.normalizedUrl, {
       headers: {
-        "User-Agent": "Mozilla/5.0 (compatible; CouncilRoom/1.0)",
-        Accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8",
+        "User-Agent": "Mozilla/5.0 (compatible; Roundtable/1.0)",
+        Accept: "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5",
       },
-      signal,
+      redirect: "follow",
+      signal: combinedSignal,
     });
+    if (response.url) {
+      const redirectSafety = isSafePublicHttpUrl(response.url);
+      if (!redirectSafety.ok) {
+        return {
+          title: trimmedUrl,
+          url: trimmedUrl,
+          content: `网页重定向目标被安全策略拦截: ${redirectSafety.reason}`,
+        };
+      }
+    }
     if (!response.ok) {
       return {
         title: trimmedUrl,
@@ -169,11 +260,25 @@ export async function executeReadWebpage(
         content: `网页访问返回状态码 ${response.status}`,
       };
     }
+    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    if (
+      contentType &&
+      !contentType.includes("text/") &&
+      !contentType.includes("html") &&
+      !contentType.includes("xml") &&
+      !contentType.includes("json")
+    ) {
+      return {
+        title: trimmedUrl,
+        url: trimmedUrl,
+        content: `暂不支持解析二进制或非文本内容 (${contentType})`,
+      };
+    }
     const rawBody = await response.text();
-    const { title, text } = extractReadableTextFromHtml(rawBody);
+    const { title, text } = extractReadableTextFromHtml(rawBody.slice(0, 250000));
     return {
       title: title || trimmedUrl,
-      url: trimmedUrl,
+      url: safety.normalizedUrl,
       content: text.slice(0, 6000),
     };
   } catch (error) {
