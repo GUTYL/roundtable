@@ -130,7 +130,7 @@ bun test
 systemctl --user status roundtable-web.service
 
 # 更新前端构建并平滑重启服务
-cd /home/yang/code/chat/roundtable && bun run build:client
+cd /path/to/roundtable && bun run build:client
 systemctl --user restart roundtable-web.service
 
 # 实时查看服务端日志
