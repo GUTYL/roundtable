@@ -182,7 +182,7 @@ export class RelayEngine {
       senderId: "host",
       senderName: "群主",
       senderAvatar: "👤",
-      senderColor: "#0f172a",
+      senderColor: "#2563eb",
       modelLabel: null,
       content,
       mentions: mentionIds,

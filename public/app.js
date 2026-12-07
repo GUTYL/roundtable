@@ -296,6 +296,7 @@ function renderMarkdownHtml(markdown, castNames = []) {
     codeBlocks.push(buildCodeBlockHtml(lang, codeContent));
     return placeholder;
   });
+  withPlaceholders = withPlaceholders.replace(/<\s*[|｜]{1,2}\s*DSML\s*[|｜]{1,2}[\s\S]*?<\/\s*[|｜]{1,2}\s*DSML\s*[|｜]{1,2}\s*(?:function_calls|calls|invoke)\s*>/gi, "").replace(/<\s*\/?\s*[|｜]{1,2}\s*DSML\s*[|｜]{1,2}[^>]*>/gi, "");
   const lines = withPlaceholders.split(`
 `);
   const htmlParts = [];
@@ -512,6 +513,10 @@ var rightDrawerEl;
 var modalRootEl;
 var pendingDeltaMessageIds = new Set;
 var deltaFlushRafId = null;
+var isTimelinePinnedToBottom = true;
+var isProgrammaticScroll = false;
+var lastTimelineScrollTop = 0;
+var lastTimelineTouchY = null;
 var SCENARIO_TEMPLATES = [
   {
     key: "council_arch",
@@ -590,7 +595,8 @@ function updateScrollBottomButton() {
     return;
   }
   const distance = timelineEl.scrollHeight - timelineEl.scrollTop - timelineEl.clientHeight;
-  scrollBottomBtnEl.style.display = distance > 220 ? "inline-flex" : "none";
+  const shouldShow = distance > 180 || !isTimelinePinnedToBottom && distance > 64;
+  scrollBottomBtnEl.style.display = shouldShow ? "inline-flex" : "none";
 }
 function getActiveRoom() {
   if (!state.activeRoomId) {
@@ -810,7 +816,35 @@ function mountSkeleton() {
   sendBtnEl.addEventListener("click", () => {
     submitHostMessage();
   });
-  timelineEl.addEventListener("scroll", updateScrollBottomButton);
+  timelineEl.addEventListener("wheel", (event) => {
+    if (event.deltaY < 0) {
+      isTimelinePinnedToBottom = false;
+      updateScrollBottomButton();
+    }
+  }, { passive: true });
+  timelineEl.addEventListener("touchstart", (event) => {
+    lastTimelineTouchY = event.touches[0]?.clientY ?? null;
+  }, { passive: true });
+  timelineEl.addEventListener("touchmove", (event) => {
+    const currentY = event.touches[0]?.clientY ?? null;
+    if (currentY !== null && lastTimelineTouchY !== null && currentY - lastTimelineTouchY > 4) {
+      isTimelinePinnedToBottom = false;
+      updateScrollBottomButton();
+    }
+    lastTimelineTouchY = currentY;
+  }, { passive: true });
+  timelineEl.addEventListener("scroll", () => {
+    if (!isProgrammaticScroll) {
+      const distance = timelineEl.scrollHeight - timelineEl.scrollTop - timelineEl.clientHeight;
+      if (timelineEl.scrollTop < lastTimelineScrollTop - 2) {
+        isTimelinePinnedToBottom = false;
+      } else if (distance <= 24) {
+        isTimelinePinnedToBottom = true;
+      }
+    }
+    lastTimelineScrollTop = timelineEl.scrollTop;
+    updateScrollBottomButton();
+  });
   scrollBottomBtnEl.addEventListener("click", () => {
     scrollToTimelineBottom(true);
   });
@@ -899,11 +933,23 @@ function syncDocEditorDraftFromActive() {
   }
 }
 function scrollToTimelineBottom(force = false) {
-  const distance = timelineEl.scrollHeight - timelineEl.scrollTop - timelineEl.clientHeight;
-  if (force || distance < 160) {
-    timelineEl.scrollTop = timelineEl.scrollHeight;
+  if (!timelineEl) {
+    return;
   }
-  updateScrollBottomButton();
+  if (force) {
+    isTimelinePinnedToBottom = true;
+  }
+  if (isTimelinePinnedToBottom) {
+    isProgrammaticScroll = true;
+    timelineEl.scrollTop = timelineEl.scrollHeight;
+    lastTimelineScrollTop = timelineEl.scrollTop;
+    window.requestAnimationFrame(() => {
+      isProgrammaticScroll = false;
+      updateScrollBottomButton();
+    });
+  } else {
+    updateScrollBottomButton();
+  }
 }
 function renderRoomStage() {
   workbenchRoot.classList.toggle("right-collapsed", state.rightCollapsed);
@@ -3402,6 +3448,9 @@ function handleServerEvent(event) {
     if (!state.messages.some((msg) => msg.id === event.message.id)) {
       state.messages.push(event.message);
       patchSingleMessageInTimeline(event.message);
+      if (event.message.senderType === "host") {
+        scrollToTimelineBottom(true);
+      }
       renderRelayBar();
     }
     return;

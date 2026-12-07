@@ -62,6 +62,137 @@ function safeJsonParse(raw: string): Record<string, unknown> {
   }
 }
 
+const DSML_TAG_OPEN_REGEX = /<\s*\/?\s*[|｜]{1,2}\s*DSML\s*[|｜]{1,2}/i;
+const DSML_PARTIAL_TAIL_REGEX =
+  /^<\s*\/?\s*[|｜]{0,2}\s*(?:D(?:S(?:M(?:L(?:\s*[|｜]{0,2})?)?)?)?)?$/i;
+const DSML_CLOSE_CONTAINER_REGEX =
+  /<\/\s*[|｜]{1,2}\s*DSML\s*[|｜]{1,2}\s*(?:function_calls|calls)\s*>/i;
+
+export function parseDsmlToolCalls(rawDsml: string, round = 0): ToolCallRequest[] {
+  if (!rawDsml) {
+    return [];
+  }
+  const invokeRegex =
+    /<\s*[|｜]{1,2}\s*DSML\s*[|｜]{1,2}\s*invoke\s+name="([^"]+)"[^>]*>([\s\S]*?)<\/\s*[|｜]{1,2}\s*DSML\s*[|｜]{1,2}\s*invoke\s*>/gi;
+  const paramRegex =
+    /<\s*[|｜]{1,2}\s*DSML\s*[|｜]{1,2}\s*parameter\s+name="([^"]+)"([^>]*)>([\s\S]*?)<\/\s*[|｜]{1,2}\s*DSML\s*[|｜]{1,2}\s*parameter\s*>/gi;
+
+  const calls: ToolCallRequest[] = [];
+  let invokeIdx = 0;
+  for (const invMatch of rawDsml.matchAll(invokeRegex)) {
+    const toolName = (invMatch[1] ?? "").trim();
+    const invokeBody = invMatch[2] ?? "";
+    if (!toolName) {
+      continue;
+    }
+    const argsObj: Record<string, unknown> = {};
+    for (const paramMatch of invokeBody.matchAll(paramRegex)) {
+      const paramName = (paramMatch[1] ?? "").trim();
+      const paramAttrs = paramMatch[2] ?? "";
+      const rawVal = (paramMatch[3] ?? "").replace(/^\r?\n/, "").replace(/\r?\n$/, "");
+      if (!paramName) {
+        continue;
+      }
+      if (/string\s*=\s*"false"/i.test(paramAttrs)) {
+        try {
+          argsObj[paramName] = JSON.parse(rawVal.trim());
+        } catch {
+          argsObj[paramName] = rawVal;
+        }
+      } else {
+        argsObj[paramName] = rawVal;
+      }
+    }
+    calls.push({
+      callId: `dsml_call_${round}_${invokeIdx}`,
+      name: toolName,
+      argumentsJson: JSON.stringify(argsObj),
+    });
+    invokeIdx += 1;
+  }
+  return calls;
+}
+
+export class DsmlStreamExtractor {
+  private insideDsml = false;
+  private pendingTail = "";
+  private activeBlockBuffer = "";
+  private readonly capturedBlocks: string[] = [];
+
+  public push(chunk: string): string {
+    if (!chunk) {
+      return "";
+    }
+    let working = this.pendingTail + chunk;
+    this.pendingTail = "";
+    let visibleOut = "";
+
+    while (working.length > 0) {
+      if (!this.insideDsml) {
+        const openMatch = DSML_TAG_OPEN_REGEX.exec(working);
+        if (openMatch && openMatch.index >= 0) {
+          visibleOut += working.slice(0, openMatch.index);
+          this.insideDsml = true;
+          working = working.slice(openMatch.index);
+          continue;
+        }
+
+        const searchStart = Math.max(0, working.length - 20);
+        const lastLt = working.lastIndexOf("<");
+        if (lastLt >= searchStart) {
+          const candidateTail = working.slice(lastLt);
+          if (DSML_PARTIAL_TAIL_REGEX.test(candidateTail)) {
+            visibleOut += working.slice(0, lastLt);
+            this.pendingTail = candidateTail;
+            break;
+          }
+        }
+
+        visibleOut += working;
+        break;
+      } else {
+        this.activeBlockBuffer += working;
+        working = "";
+        const closeMatch = DSML_CLOSE_CONTAINER_REGEX.exec(this.activeBlockBuffer);
+        if (closeMatch && closeMatch.index >= 0) {
+          const endIdx = closeMatch.index + closeMatch[0].length;
+          this.capturedBlocks.push(this.activeBlockBuffer.slice(0, endIdx));
+          const remainder = this.activeBlockBuffer.slice(endIdx);
+          this.activeBlockBuffer = "";
+          this.insideDsml = false;
+          working = remainder;
+        }
+      }
+    }
+
+    return visibleOut;
+  }
+
+  public flush(): { trailingVisible: string; capturedToolCalls: (round?: number) => ToolCallRequest[] } {
+    let trailingVisible = "";
+    if (this.insideDsml) {
+      if (this.activeBlockBuffer) {
+        this.capturedBlocks.push(this.activeBlockBuffer);
+        this.activeBlockBuffer = "";
+      }
+      this.insideDsml = false;
+    } else if (this.pendingTail) {
+      if (!DSML_TAG_OPEN_REGEX.test(this.pendingTail)) {
+        trailingVisible = this.pendingTail;
+      } else {
+        this.capturedBlocks.push(this.pendingTail);
+      }
+      this.pendingTail = "";
+    }
+
+    const joined = this.capturedBlocks.join("\n");
+    return {
+      trailingVisible,
+      capturedToolCalls: (round = 0) => parseDsmlToolCalls(joined, round),
+    };
+  }
+}
+
 async function* readSseLines(
   response: Response,
   signal: AbortSignal,
@@ -161,6 +292,7 @@ async function streamOpenAiCompatible(params: StreamTurnParams): Promise<void> {
     let assistantContent = "";
     let assistantReasoning = "";
     const toolCallsByIndex = new Map<number, ToolCallRequest>();
+    const dsmlExtractor = new DsmlStreamExtractor();
     let haltedEarly = false;
 
     for await (const packet of readSseLines(response, params.signal)) {
@@ -181,11 +313,14 @@ async function streamOpenAiCompatible(params: StreamTurnParams): Promise<void> {
         params.onReasoningDelta(delta.reasoning_content);
       }
       if (typeof delta.content === "string" && delta.content.length > 0) {
-        assistantContent += delta.content;
-        const stopRequested = params.onContentDelta(delta.content);
-        if (stopRequested === true) {
-          haltedEarly = true;
-          break;
+        const cleanDelta = dsmlExtractor.push(delta.content);
+        if (cleanDelta.length > 0) {
+          assistantContent += cleanDelta;
+          const stopRequested = params.onContentDelta(cleanDelta);
+          if (stopRequested === true) {
+            haltedEarly = true;
+            break;
+          }
         }
       }
       if (!isFinalSynthesisRound && Array.isArray(delta.tool_calls)) {
@@ -210,6 +345,22 @@ async function streamOpenAiCompatible(params: StreamTurnParams): Promise<void> {
           toolCallsByIndex.set(idx, existing);
         }
       }
+    }
+
+    const dsmlFlushed = dsmlExtractor.flush();
+    if (!haltedEarly && dsmlFlushed.trailingVisible.length > 0) {
+      assistantContent += dsmlFlushed.trailingVisible;
+      const stopRequested = params.onContentDelta(dsmlFlushed.trailingVisible);
+      if (stopRequested === true) {
+        haltedEarly = true;
+      }
+    }
+
+    if (!isFinalSynthesisRound && toolCallsByIndex.size === 0) {
+      const dsmlCalls = dsmlFlushed.capturedToolCalls(round);
+      dsmlCalls.forEach((call, idx) => {
+        toolCallsByIndex.set(idx, call);
+      });
     }
 
     if (haltedEarly || isFinalSynthesisRound || toolCallsByIndex.size === 0) {

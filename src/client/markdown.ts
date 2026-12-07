@@ -122,6 +122,13 @@ export function renderMarkdownHtml(markdown: string, castNames: string[] = []): 
       return placeholder;
     },
   );
+  // Strip any leaked raw DSML tool-call markup outside fenced code blocks
+  withPlaceholders = withPlaceholders
+    .replace(
+      /<\s*[|｜]{1,2}\s*DSML\s*[|｜]{1,2}[\s\S]*?<\/\s*[|｜]{1,2}\s*DSML\s*[|｜]{1,2}\s*(?:function_calls|calls|invoke)\s*>/gi,
+      "",
+    )
+    .replace(/<\s*\/?\s*[|｜]{1,2}\s*DSML\s*[|｜]{1,2}[^>]*>/gi, "");
 
   const lines = withPlaceholders.split("\n");
   const htmlParts: string[] = [];

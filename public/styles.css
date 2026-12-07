@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   --bg-app: #f8fafc;
   --bg-panel: #ffffff;
   --bg-subtle: #f1f5f9;
@@ -358,38 +359,47 @@ html, body, #app {
   word-break: break-word;
 }
 
+.msg-row.host .msg-avatar {
+  background: var(--accent) !important;
+}
+
 .msg-row.host .msg-card {
-  background: #1e293b;
-  color: #f8fafc;
-  border-color: #1e293b;
+  background: #eff6ff;
+  color: var(--text-primary);
+  border-color: #bfdbfe;
 }
 
 .msg-row.host .mention-chip {
-  background: rgba(96, 165, 250, 0.25);
-  color: #93c5fd;
+  background: #dbeafe;
+  color: #1d4ed8;
 }
 
 .msg-row.host .md-content blockquote {
-  color: #cbd5e1;
+  color: var(--text-secondary);
   border-left-color: #60a5fa;
 }
 
 .msg-row.host .md-content code {
-  background: rgba(255, 255, 255, 0.14);
-  color: #f1f5f9;
+  background: rgba(37, 99, 235, 0.1);
+  color: #1e3a8a;
+}
+
+.msg-row.host .md-content pre code {
+  background: none;
+  color: inherit;
 }
 
 .msg-row.host .md-content a {
-  color: #93c5fd;
+  color: var(--accent);
 }
 
 .msg-row.host .md-table th,
 .msg-row.host .md-table td {
-  border-color: #334155;
+  border-color: #bfdbfe;
 }
 
 .msg-row.host .md-table th {
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(37, 99, 235, 0.08);
 }
 
 .msg-notice {
@@ -551,6 +561,8 @@ html, body, #app {
   padding: 10px 12px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  color: var(--text-primary);
   font-size: 14px;
   font-family: inherit;
   line-height: 1.5;
@@ -686,6 +698,8 @@ html, body, #app {
   padding: 10px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  color: var(--text-primary);
   resize: vertical;
 }
 
@@ -850,7 +864,7 @@ html, body, #app {
 }
 
 .msg-row.host .md-table tbody tr:nth-child(even) {
-  background: rgba(255, 255, 255, 0.03);
+  background: rgba(37, 99, 235, 0.04);
 }
 
 .md-content code {
@@ -961,6 +975,8 @@ html, body, #app {
   padding: 8px 10px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  color: var(--text-primary);
   font-size: 13.5px;
   font-family: inherit;
 }

@@ -157,6 +157,10 @@ let modalRootEl!: HTMLElement;
 
 const pendingDeltaMessageIds = new Set<string>();
 let deltaFlushRafId: number | null = null;
+let isTimelinePinnedToBottom = true;
+let isProgrammaticScroll = false;
+let lastTimelineScrollTop = 0;
+let lastTimelineTouchY: number | null = null;
 
 interface ScenarioTemplate {
   key: string;
@@ -259,7 +263,8 @@ function updateScrollBottomButton(): void {
     return;
   }
   const distance = timelineEl.scrollHeight - timelineEl.scrollTop - timelineEl.clientHeight;
-  scrollBottomBtnEl.style.display = distance > 220 ? "inline-flex" : "none";
+  const shouldShow = distance > 180 || (!isTimelinePinnedToBottom && distance > 64);
+  scrollBottomBtnEl.style.display = shouldShow ? "inline-flex" : "none";
 }
 
 function getActiveRoom(): RoomSummary | null {
@@ -494,7 +499,47 @@ function mountSkeleton(): void {
   sendBtnEl.addEventListener("click", () => {
     void submitHostMessage();
   });
-  timelineEl.addEventListener("scroll", updateScrollBottomButton);
+  timelineEl.addEventListener(
+    "wheel",
+    (event) => {
+      if (event.deltaY < 0) {
+        isTimelinePinnedToBottom = false;
+        updateScrollBottomButton();
+      }
+    },
+    { passive: true },
+  );
+  timelineEl.addEventListener(
+    "touchstart",
+    (event) => {
+      lastTimelineTouchY = event.touches[0]?.clientY ?? null;
+    },
+    { passive: true },
+  );
+  timelineEl.addEventListener(
+    "touchmove",
+    (event) => {
+      const currentY = event.touches[0]?.clientY ?? null;
+      if (currentY !== null && lastTimelineTouchY !== null && currentY - lastTimelineTouchY > 4) {
+        isTimelinePinnedToBottom = false;
+        updateScrollBottomButton();
+      }
+      lastTimelineTouchY = currentY;
+    },
+    { passive: true },
+  );
+  timelineEl.addEventListener("scroll", () => {
+    if (!isProgrammaticScroll) {
+      const distance = timelineEl.scrollHeight - timelineEl.scrollTop - timelineEl.clientHeight;
+      if (timelineEl.scrollTop < lastTimelineScrollTop - 2) {
+        isTimelinePinnedToBottom = false;
+      } else if (distance <= 24) {
+        isTimelinePinnedToBottom = true;
+      }
+    }
+    lastTimelineScrollTop = timelineEl.scrollTop;
+    updateScrollBottomButton();
+  });
   scrollBottomBtnEl.addEventListener("click", () => {
     scrollToTimelineBottom(true);
   });
@@ -606,11 +651,23 @@ function syncDocEditorDraftFromActive(): void {
 }
 
 function scrollToTimelineBottom(force = false): void {
-  const distance = timelineEl.scrollHeight - timelineEl.scrollTop - timelineEl.clientHeight;
-  if (force || distance < 160) {
-    timelineEl.scrollTop = timelineEl.scrollHeight;
+  if (!timelineEl) {
+    return;
   }
-  updateScrollBottomButton();
+  if (force) {
+    isTimelinePinnedToBottom = true;
+  }
+  if (isTimelinePinnedToBottom) {
+    isProgrammaticScroll = true;
+    timelineEl.scrollTop = timelineEl.scrollHeight;
+    lastTimelineScrollTop = timelineEl.scrollTop;
+    window.requestAnimationFrame(() => {
+      isProgrammaticScroll = false;
+      updateScrollBottomButton();
+    });
+  } else {
+    updateScrollBottomButton();
+  }
 }
 
 function renderRoomStage(): void {
@@ -3562,6 +3619,9 @@ function handleServerEvent(event: ServerEvent): void {
     if (!state.messages.some((msg) => msg.id === event.message.id)) {
       state.messages.push(event.message);
       patchSingleMessageInTimeline(event.message);
+      if (event.message.senderType === "host") {
+        scrollToTimelineBottom(true);
+      }
       renderRelayBar();
     }
     return;

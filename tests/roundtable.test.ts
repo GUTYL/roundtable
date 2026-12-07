@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { renderMarkdownHtml } from "../src/client/markdown";
 import { createAppHandler } from "../src/server/app";
 import { AppDatabase } from "../src/server/db";
+import { DsmlStreamExtractor, parseDsmlToolCalls } from "../src/server/domain/llmAdapter";
 import { parseMentionsFromText } from "../src/server/domain/mentions";
 import { buildFirstPersonContext, ImpersonationStreamGuard } from "../src/server/domain/projection";
 import { RelayEngine } from "../src/server/domain/relayEngine";
@@ -1004,5 +1005,109 @@ describe("End-to-end RelayEngine, Smart Casting, Artifact Snapshots, Rollback & 
     const autoSummary = await relay.compactRoomHistoryIfNeeded(room.id, false);
     expect(autoSummary).not.toBeNull();
     expect(autoSummary!.upToSeq).toBeGreaterThan(0);
+  });
+
+  test("intercepts streamed <｜｜DSML｜｜ calls> raw markup, strips it from chat output, and executes parsed tool calls", async () => {
+    const rawSample = [
+      "我先检索核实四条相关线索：\n\n",
+      "<｜｜DSML｜｜ calls>\n\n",
+      '<｜｜DSML｜｜ invoke name="create_artifact">\n',
+      '<｜｜DSML｜｜ parameter name="title" string="true">调研速记</｜｜DSML｜｜ parameter>\n',
+      '<｜｜DSML｜｜ parameter name="content" string="true"># 调研速记\n- 已完成四项检索核实</｜｜DSML｜｜ parameter>\n',
+      "</｜｜DSML｜｜ invoke>\n\n",
+      "</｜｜DSML｜｜ calls>",
+    ].join("");
+
+    // 1) Unit test character-by-character streaming extraction
+    const extractor = new DsmlStreamExtractor();
+    let visible = "";
+    for (let i = 0; i < rawSample.length; i += 3) {
+      visible += extractor.push(rawSample.slice(i, i + 3));
+    }
+    const flushed = extractor.flush();
+    visible += flushed.trailingVisible;
+    expect(visible.trim()).toBe("我先检索核实四条相关线索：");
+    expect(visible).not.toContain("DSML");
+
+    const parsedCalls = flushed.capturedToolCalls(0);
+    expect(parsedCalls.length).toBe(1);
+    expect(parsedCalls[0]?.name).toBe("create_artifact");
+    expect(JSON.parse(parsedCalls[0]!.argumentsJson).title).toBe("调研速记");
+
+    // 2) Verify defensive markdown cleanup for legacy stored messages
+    const legacyRendered = renderMarkdownHtml(`前缀结论\n\n${rawSample}`);
+    expect(legacyRendered).toContain("前缀结论");
+    expect(legacyRendered).not.toContain("DSML");
+
+    // 3) End-to-end RelayEngine execution when provider leaks DSML in delta.content
+    const db = new AppDatabase(":memory:");
+    const dsProvider = db.upsertProvider({
+      id: "mock-dsml",
+      name: "Mock DeepSeek Gateway",
+      protocol: "openai",
+      baseUrl: "http://mock-dsml.local/v1",
+      apiKey: "sk-dsml",
+      models: ["deepseek-v4-pro"],
+      enabled: true,
+    });
+    db.saveSettings({
+      defaultProviderId: dsProvider.id,
+      defaultModel: "deepseek-v4-pro",
+      moderatorProviderId: "demo",
+      moderatorModel: "council-simulator-v1",
+    });
+
+    const researcher = db.listRosterAgents().find((ag) => ag.name === "陈默")!;
+    const room = db.createRoom({
+      title: "DSML 拦截执行测试",
+      topic: "测试原生 DSML 标签转真实工具调用",
+      maxRelayTurns: 1,
+      rosterAgentIds: [researcher.id],
+    });
+
+    const originalFetch = globalThis.fetch;
+    let roundIdx = 0;
+    try {
+      globalThis.fetch = (async () => {
+        const ssePayload =
+          roundIdx === 0
+            ? [
+                `data: ${JSON.stringify({ choices: [{ delta: { content: rawSample.slice(0, 28) } }] })}`,
+                "",
+                `data: ${JSON.stringify({ choices: [{ delta: { content: rawSample.slice(28) } }] })}`,
+                "",
+                "data: [DONE]",
+                "",
+              ]
+            : [
+                `data: ${JSON.stringify({
+                  choices: [{ delta: { content: "\n\n核查完毕，已将结果整理写入《调研速记》。" } }],
+                })}`,
+                "",
+                "data: [DONE]",
+                "",
+              ];
+        roundIdx += 1;
+        return new Response(ssePayload.join("\n"), {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }) as unknown as typeof fetch;
+
+      const relay = new RelayEngine(db);
+      await relay.postHostMessage(room.id, "@陈默 请检索核实并沉淀速记");
+      await waitForRoomIdle(db, room.id);
+
+      expect(roundIdx).toBe(2);
+      const docs = db.listArtifacts(room.id);
+      expect(docs.length).toBe(1);
+      expect(docs[0]?.title).toBe("调研速记");
+
+      const replyMsg = db.listMessages(room.id).find((m) => m.senderType === "agent")!;
+      expect(replyMsg.content).not.toContain("DSML");
+      expect(replyMsg.content).toContain("核查完毕，已将结果整理写入《调研速记》。");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
